@@ -6,7 +6,8 @@ from uuid import uuid4
 
 from PIL import Image
 
-from desktop_monitor.protocol import MAX_IMAGE_BYTES, MAX_IMAGE_EDGE, Activity, Evidence
+from desktop_monitor.config import EvidenceImageConfig
+from desktop_monitor.protocol import Activity, Evidence
 
 
 @dataclass(frozen=True)
@@ -17,10 +18,13 @@ class Input:
     target: int | None = None
     point: tuple[int, int] | None = None
     count: int = 1
+    window: int | None = None
+    app: str = ""
 
 
 class EvidenceCache:
-    def __init__(self):
+    def __init__(self, image_config: EvidenceImageConfig | None = None):
+        self.image_config = image_config or EvidenceImageConfig()
         self.blobs: dict[str, tuple[bytes, int]] = {}
         self.refs: OrderedDict[str, tuple[str, bool]] = OrderedDict()
         self.frames: OrderedDict[str, str] = OrderedDict()
@@ -75,17 +79,14 @@ class EvidenceCache:
             return None
         return Evidence(evidence_id=item, phase=phase, captured_ms=header["ended_ms"] - start_tick)
 
-    @staticmethod
-    def _encode(raw):
+    def _encode(self, raw):
+        config = self.image_config
+        encoded = io.BytesIO()
         with Image.open(io.BytesIO(raw)) as image:
-            image.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE))
-            rgb = image.convert("RGB")
-            for quality in (82, 65, 45):
-                encoded = io.BytesIO()
-                rgb.save(encoded, "JPEG", quality=quality)
-                if encoded.tell() <= MAX_IMAGE_BYTES:
-                    return encoded.getvalue()
-        return None
+            image.thumbnail((config.max_width, config.max_height), Image.Resampling.LANCZOS)
+            with image.convert("RGB") as rgb:
+                rgb.save(encoded, "JPEG", quality=config.jpeg_quality, optimize=True)
+        return encoded.getvalue() if encoded.tell() <= config.max_bytes else None
 
 
 class Preprocess:

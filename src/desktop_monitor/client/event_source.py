@@ -1,10 +1,14 @@
 import asyncio
 import ctypes
 from ctypes import wintypes
+from dataclasses import replace
 from threading import Event, Thread
 
+import win32api
+import win32con
 import win32gui
 
+from desktop_monitor.client.display import contains_window
 from desktop_monitor.client.preprocess import Input
 
 USER = ctypes.WinDLL("user32", use_last_error=True)
@@ -99,11 +103,25 @@ def event_tick(value):
     return current - ((current - value) & 0xFFFFFFFF)
 
 
+def primary_bounds():
+    monitor = win32api.MonitorFromPoint((0, 0), win32con.MONITOR_DEFAULTTOPRIMARY)
+    return win32api.GetMonitorInfo(monitor)["Monitor"]
+
+
 def windows():
+    physical_coordinates()
+    bounds = primary_bounds()
     result = []
 
     def named(handle, _):
-        if win32gui.IsWindowVisible(handle) and (title := win32gui.GetWindowText(handle)):
+        if not win32gui.IsWindowVisible(handle) or win32gui.IsIconic(handle):
+            return
+        try:
+            title = win32gui.GetWindowText(handle)
+            rectangle = win32gui.GetWindowRect(handle)
+        except win32gui.error:
+            return
+        if title and contains_window(bounds, rectangle):
             result.append((handle, title))
 
     win32gui.EnumWindows(named, None)
@@ -111,9 +129,23 @@ def windows():
 
 
 def scope(handle):
+    if handle is None:
+        return primary_bounds()
     if win32gui.GetForegroundWindow() != handle or win32gui.IsIconic(handle):
         return None
-    return win32gui.GetWindowRect(handle)
+    try:
+        rectangle = win32gui.GetWindowRect(handle)
+        return rectangle if contains_window(primary_bounds(), rectangle) else None
+    except win32gui.error:
+        return None
+
+
+def foreground_primary():
+    window = win32gui.GetForegroundWindow()
+    primary = win32api.MonitorFromPoint((0, 0), win32con.MONITOR_DEFAULTTOPRIMARY)
+    if window and win32api.MonitorFromWindow(window, win32con.MONITOR_DEFAULTTONULL) == primary:
+        return window
+    return None
 
 
 class EventSource:
@@ -151,15 +183,20 @@ class EventSource:
     def _mouse(self, msg, address):
         event = ctypes.cast(address, ctypes.POINTER(Mouse)).contents
         point = event.point.x, event.point.y
+        left, top, right, bottom = primary_bounds()
+        if not (left <= point[0] < right and top <= point[1] < bottom):
+            return None
         hit = win32gui.WindowFromPoint(point)
-        if not hit or win32gui.GetAncestor(hit, 2) != self.window:
+        window = win32gui.GetAncestor(hit, 2) if hit else None
+        if not window or (self.window is not None and window != self.window):
             return None
         name = win32gui.GetClassName(hit).lower()
-        target = hit if hit != self.window and name in _SAFE_CONTROLS else None
+        target = hit if hit != window and name in _SAFE_CONTROLS else None
+        app = win32gui.GetWindowText(window) or win32gui.GetClassName(window)
         tick = event_tick(event.time)
         if msg in _BUTTONS:
             kind, button = _BUTTONS[msg]
-            return Input(tick, kind, button, target, point)
+            return Input(tick, kind, button, target, point, window=window, app=app)
         if msg == 0x20A:
             delta = ctypes.c_short(event.data >> 16).value
             if delta:
@@ -170,13 +207,13 @@ class EventSource:
                     target,
                     point,
                     max(1, abs(delta) // 120),
+                    window=window,
+                    app=app,
                 )
         return None
 
     @staticmethod
     def _keyboard(msg, address):
-        if msg not in (0x100, 0x104):
-            return None
         event = ctypes.cast(address, ctypes.POINTER(Key)).contents
         vk = event.vk
         tick = event_tick(event.time)
@@ -195,16 +232,34 @@ class EventSource:
     def _listen(self):
         @CALLBACK
         def mouse(code, message, address):
+            if message not in _BUTTONS and message != 0x20A:
+                return USER.CallNextHookEx(None, code, message, address)
             return route(self._mouse, code, message, address)
 
         @CALLBACK
         def keyboard(code, message, address):
-            return route(self._keyboard, code, message, address)
+            if message not in (0x100, 0x104):
+                return USER.CallNextHookEx(None, code, message, address)
+            return route(keyboard_event, code, message, address)
+
+        def keyboard_event(message, address):
+            window = self.window if self.window is not None else foreground_primary()
+            if window is None:
+                return None
+            raw = self._keyboard(message, address)
+            if raw is not None:
+                app = win32gui.GetWindowText(window) or win32gui.GetClassName(window)
+                return replace(raw, window=window, app=app)
+            return None
 
         def route(convert, code, message, address):
-            if code >= 0 and self.enabled and win32gui.GetForegroundWindow() == self.window:
+            if code >= 0 and self.enabled:
                 try:
-                    raw = convert(message, address)
+                    raw = (
+                        convert(message, address)
+                        if self.window is None or scope(self.window) is not None
+                        else None
+                    )
                     if raw is not None:
                         self.loop.call_soon_threadsafe(self._enqueue, raw)
                 except (OSError, RuntimeError, win32gui.error):

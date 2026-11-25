@@ -1,0 +1,10 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+websockets>=14,<17
+httpx>=0.27,<1
+openai>=1.60,<3
+mcp>=1.26,<2
+pydantic>=2.11,<3
+pillow>=11,<14
+python-dotenv>=1,<2
+pywin32>=310; sys_platform == 'win32'

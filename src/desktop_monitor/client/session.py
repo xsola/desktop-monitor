@@ -26,8 +26,8 @@ class PacketBuffer:
         self.items.clear()
 
 
-async def demo(server):
-    cache = EvidenceCache()
+async def demo(server, *, image_config=None):
+    cache = EvidenceCache(image_config)
     png = io.BytesIO()
     with Image.new("RGB", (96, 64), "#223b5e") as image:
         image.save(png, "PNG")
@@ -62,39 +62,50 @@ async def demo(server):
         return transport.session
 
 
-async def record(server, window, title, duration, executable, fps):
+async def record(
+    server, window, title, duration, executable, fps, *, mcp_script=None, image_config=None
+):
     if sys.platform != "win32":
         raise RuntimeError("Desktop recording requires Windows.")
     from desktop_monitor.client.event_source import EventSource, physical_coordinates, scope, ticks
 
     physical_coordinates()
-    cache = EvidenceCache()
+    cache = EvidenceCache(image_config)
     async with Transport.open(server, cache) as transport:
-        async with MCP.connect(executable) as capture:
+        async with MCP.connect(
+            executable,
+            mcp_script,
+            full_display=window is None,
+            capture_size=(cache.image_config.max_width, cache.image_config.max_height),
+        ) as capture:
             start = ticks()
             processor = Preprocess(title, start, capture, cache)
             packets = PacketBuffer(transport)
             last_input = start
             idle_since = None
             next_idle = start + 60_000
-            deadline = start + duration * 1000
+            deadline = None if duration is None else start + duration * 1000
             next_packet = start + 5000
             bounds = None
             retry_at = 0
+            active_window = None
 
-            async def boundary(now, detail):
+            async def boundary(now, detail, app=None):
                 nonlocal idle_since
                 if idle_since is not None and now > idle_since:
                     packets.append(await processor.add("idle", "", None, idle_since, now))
                     idle_since = None
                 processor.boundary()
+                packets.append(await processor.flush(now))
+                if app:
+                    processor.app = app[:200]
                 packets.append(await processor.add("window_change", detail, None, now, now))
                 packets.append(await processor.flush(now))
                 packets.flush()
 
             async with EventSource(window, asyncio.get_running_loop()) as events:
                 try:
-                    while ticks() < deadline and not (
+                    while (deadline is None or ticks() < deadline) and not (
                         transport.overflow or transport.ready.is_set()
                     ):
                         now = ticks()
@@ -102,9 +113,17 @@ async def record(server, window, title, duration, executable, fps):
                         if current != bounds:
                             await capture.stop()
                             if bounds is not None:
-                                await boundary(now, "离开目标窗口或窗口边界变化")
+                                await boundary(
+                                    now,
+                                    "主屏布局变化"
+                                    if window is None
+                                    else "离开目标窗口或窗口边界变化",
+                                )
                             if current is not None:
-                                await boundary(now, "进入目标窗口")
+                                await boundary(
+                                    now, "开始观察主屏" if window is None else "进入目标窗口", title
+                                )
+                            active_window = None
                             bounds = current
                             last_input, next_idle = now, now + 60_000
                             while not events.queue.empty():
@@ -118,7 +137,14 @@ async def record(server, window, title, duration, executable, fps):
                             raw = await asyncio.wait_for(events.queue.get(), timeout=0.10)
                         except TimeoutError:
                             raw = None
-                        if raw and bounds:
+                        if raw and bounds and raw.tick >= start:
+                            if (
+                                window is None
+                                and raw.window is not None
+                                and raw.window != active_window
+                            ):
+                                await boundary(raw.tick, "切换操作窗口", raw.app)
+                                active_window = raw.window
                             if idle_since is not None and raw.tick > idle_since:
                                 packets.append(
                                     await processor.add("idle", "", None, idle_since, raw.tick)
@@ -147,7 +173,7 @@ async def record(server, window, title, duration, executable, fps):
                             packets.flush()
                             next_packet = now + 5000
                 except (KeyboardInterrupt, asyncio.CancelledError):
-                    pass
+                    print("Recording stopped. Finalizing the report…", file=sys.stderr, flush=True)
                 now = ticks()
                 if idle_since is not None and now > idle_since:
                     packets.append(await processor.add("idle", "", None, idle_since, now))

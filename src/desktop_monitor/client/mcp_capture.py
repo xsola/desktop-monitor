@@ -1,27 +1,83 @@
 import base64
+import importlib.util
+import subprocess
+import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import ImageContent
+
+from desktop_monitor.client.display import contains_window
 
 
 class CaptureError(Exception):
     pass
 
 
+def resolve_mcp_script(project_root: Path | None, executable: str, explicit: Path | None):
+    if explicit is not None:
+        if not explicit.is_file():
+            raise CaptureError("--mcp-script must point to an existing Python script.")
+        return explicit.resolve()
+    if project_root is not None:
+        for script in (
+            project_root / "vendor" / "desktop-mcp" / "run_mcp.py",
+            project_root.parent / "desktop-mcp" / "run_mcp.py",
+        ):
+            if script.is_file():
+                return script.resolve()
+
+    if executable == sys.executable:
+        installed = importlib.util.find_spec("desktop_mcp") is not None
+    else:
+        try:
+            probe = subprocess.run(
+                [
+                    executable,
+                    "-c",
+                    "from importlib.util import find_spec; "
+                    'raise SystemExit(0 if find_spec("desktop_mcp") else 1)',
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CaptureError("--mcp-python could not start a Python interpreter.") from exc
+        installed = probe.returncode == 0
+    if installed:
+        return None
+    raise CaptureError(
+        "Desktop MCP was not found. Initialize vendor/desktop-mcp with "
+        "'git submodule update --init --recursive', use a sibling desktop-mcp checkout, "
+        "or specify --mcp-script."
+    )
+
+
 class MCP:
     def __init__(self, session):
         self.session = session
         self.capture_id = None
+        self.capture_size: tuple[int, int] | None = None
 
     @classmethod
     @asynccontextmanager
-    async def connect(cls, executable: str):
-        params = StdioServerParameters(command=executable, args=["-m", "desktop_mcp"])
+    async def connect(
+        cls,
+        executable: str,
+        script: Path | None = None,
+        *,
+        full_display=False,
+        capture_size: tuple[int, int] | None = None,
+    ):
+        args = ["-m", "desktop_mcp"] if script is None else [str(script.resolve())]
+        params = StdioServerParameters(command=executable, args=args)
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
-            names = {tool.name for tool in (await session.list_tools()).tools}
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
             required = {
                 "list_displays",
                 "capture_start",
@@ -29,11 +85,16 @@ class MCP:
                 "capture_get_after",
                 "capture_stop",
             }
-            if missing := required - names:
+            if missing := required - tools.keys():
                 raise CaptureError(
                     f"Desktop MCP is missing capture tools: {', '.join(sorted(missing))}"
                 )
+            capture_schema = tools["capture_start"].inputSchema
+            if full_display and "window_id" in capture_schema.get("required", []):
+                raise CaptureError("Update Desktop MCP to 0.3.0 or newer for full-display capture.")
             client = cls(session)
+            if {"max_width", "max_height"} <= capture_schema.get("properties", {}).keys():
+                client.capture_size = capture_size
             try:
                 yield client
             finally:
@@ -50,31 +111,32 @@ class MCP:
         left, top, right, bottom = bounds
         response = await self.call("list_displays")
         displays = response.structuredContent["displays"]
-        display = next(
+        display = next((d for d in displays if d["is_primary"]), None)
+        if display is None or not contains_window(
             (
-                d
-                for d in displays
-                if d["left"] <= left < right <= d["left"] + d["width"]
-                and d["top"] <= top < bottom <= d["top"] + d["height"]
+                display["left"],
+                display["top"],
+                display["left"] + display["width"],
+                display["top"] + display["height"],
             ),
-            None,
-        )
-        if display is None:
-            raise CaptureError("The selected window must fit within one display.")
-        result = await self.call(
-            "capture_start",
-            {
-                "display_id": display["display_id"],
-                "window_id": window,
-                "fps": fps,
-                "region": {
-                    "x": left - display["left"],
-                    "y": top - display["top"],
-                    "width": right - left,
-                    "height": bottom - top,
-                },
+            bounds,
+        ):
+            raise CaptureError("The capture bounds must fit fully within the primary display.")
+        args = {
+            "display_id": display["display_id"],
+            "fps": fps,
+            "region": {
+                "x": left - display["left"],
+                "y": top - display["top"],
+                "width": right - left,
+                "height": bottom - top,
             },
-        )
+        }
+        if window is not None:
+            args["window_id"] = window
+        if self.capture_size is not None:
+            args["max_width"], args["max_height"] = self.capture_size
+        result = await self.call("capture_start", args)
         if result.structuredContent["clock"] != "windows_tick_ms":
             raise CaptureError("Unexpected capture clock.")
         self.capture_id = result.structuredContent["capture_id"]

@@ -4,8 +4,6 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 Id = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,80}$")]
 ShortText = Annotated[str, StringConstraints(max_length=200)]
-MAX_IMAGE_BYTES = 512 * 1024
-MAX_IMAGE_EDGE = 1280
 
 
 class WireModel(BaseModel):

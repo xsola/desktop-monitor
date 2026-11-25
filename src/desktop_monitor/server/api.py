@@ -12,9 +12,8 @@ from fastapi.responses import Response
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
+from desktop_monitor.config import EvidenceImageConfig
 from desktop_monitor.protocol import (
-    MAX_IMAGE_BYTES,
-    MAX_IMAGE_EDGE,
     Digest,
     Finished,
     Start,
@@ -25,7 +24,16 @@ from desktop_monitor.server.session import Sessions
 from desktop_monitor.server.storage import Storage
 
 
-def create_app(root: Path, *, demo: bool = False, policy=None, token: str | None = None):
+def create_app(
+    root: Path,
+    *,
+    demo: bool = False,
+    policy=None,
+    token: str | None = None,
+    image_config: EvidenceImageConfig | None = None,
+):
+    image_config = image_config or EvidenceImageConfig()
+
     @asynccontextmanager
     async def lifespan(app):
         store = Storage(root)
@@ -147,13 +155,17 @@ def create_app(root: Path, *, demo: bool = False, policy=None, token: str | None
             raise HTTPException(404)
         data = bytearray()
         async for chunk in request.stream():
-            if len(chunk) + len(data) > MAX_IMAGE_BYTES:
+            if len(chunk) + len(data) > image_config.max_bytes:
                 raise HTTPException(413)
             data.extend(chunk)
         body = bytes(data)
         try:
             with Image.open(io.BytesIO(body)) as image:
-                if image.format not in {"PNG", "JPEG"} or max(image.size) > MAX_IMAGE_EDGE:
+                if (
+                    image.format not in {"PNG", "JPEG"}
+                    or image.width > image_config.max_width
+                    or image.height > image_config.max_height
+                ):
                     raise ValueError("Unsupported image.")
                 image.verify()
         except (ValueError, OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
