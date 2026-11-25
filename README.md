@@ -65,7 +65,7 @@ python run_monitor.py record
 
 在 [config.toml](config.toml) 的 `[evidence_image]` 设置尺寸、JPEG 质量和单张大小。默认按比例缩到 `1600×900` 以内，质量 `85`，单张上限 `1024 KiB`。更改后重启客户端和服务端。跨机器部署时使用相同配置，也可用 `python run_monitor.py --config path/to/config.toml serve` 指定文件，客户端同样支持该参数。
 
-Desktop MCP 仓库的 `desktop-mcp.toml` 控制历史采集的尺寸、内存、帧数和回看时间。要提高证据分辨率，采集上限也要相应调整。
+Desktop MCP 仓库的 `desktop-mcp.toml` 控制历史采集的目标帧率、尺寸、内存和回看时间。Monitor 默认使用 MCP 配置的帧率，可用 `python run_monitor.py record --fps 8` 为本次录制覆盖。要提高证据分辨率，采集上限也要相应调整。
 
 ## 设计与开发
 

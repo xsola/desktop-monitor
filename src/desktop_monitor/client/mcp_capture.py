@@ -124,7 +124,6 @@ class MCP:
             raise CaptureError("The capture bounds must fit fully within the primary display.")
         args = {
             "display_id": display["display_id"],
-            "fps": fps,
             "region": {
                 "x": left - display["left"],
                 "y": top - display["top"],
@@ -134,6 +133,8 @@ class MCP:
         }
         if window is not None:
             args["window_id"] = window
+        if fps is not None:
+            args["fps"] = fps
         if self.capture_size is not None:
             args["max_width"], args["max_height"] = self.capture_size
         result = await self.call("capture_start", args)

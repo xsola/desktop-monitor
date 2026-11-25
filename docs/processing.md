@@ -17,12 +17,12 @@
 
 | 拟新增工具 | 作用 |
 | --- | --- |
-| `capture_start(display_id, region, window_id=None, fps=12)` | 启动本机采集会话，首帧可用后返回 `capture_id` 和时钟说明。主屏模式传入显示器全尺寸，单窗口模式再传窗口 ID。 |
+| `capture_start(display_id, region, window_id=None, fps=None)` | 启动本机采集会话，首帧可用后返回 `capture_id`、时钟说明和本次目标帧率。主屏模式传入显示器全尺寸，单窗口模式再传窗口 ID。 |
 | `capture_get_before(capture_id, event_tick_ms, tolerance_ms=500)` | 返回严格早于事件的最近合格帧，带 `frame_id`、原始采集时间和帧龄。没有合格帧时返回缺失原因。 |
 | `capture_get_after(capture_id, event_tick_ms, end_tick_ms=None)` | 在事件之后、下一动作边界之前取第一张合格帧。 |
 | `capture_stop(capture_id)` | 幂等停止采集并释放短帧缓冲。候选证据由 Client 自己保留，直到服务端完成结算。 |
 
-Desktop MCP 的采集线程在帧进入缓冲前等比缩放。支持尺寸参数的 MCP 从 Monitor 的证据图配置接收宽高请求，与 MCP 自己的上限逐项取较小值。要提高采集和证据分辨率，需在两个配置中都提高上限。缓冲的回看时间、内存和帧数在 MCP 仓库的 `desktop-mcp.toml` 调整。PNG 编码和 MCP 图片传输只处理选中的帧，证据 JPEG 仍由 Monitor 编码。帧时间和原始采集区域尺寸随历史图返回。
+Desktop MCP 的采集线程在帧进入缓冲前等比缩放。支持尺寸参数的 MCP 从 Monitor 的证据图配置接收宽高请求，与 MCP 自己的上限逐项取较小值。要提高采集和证据分辨率，需在两个配置中都提高上限。默认目标帧率、回看时间和内存在 MCP 仓库的 `desktop-mcp.toml` 调整。Monitor 只有在指定 `--fps` 时才传入帧率覆盖值。PNG 编码和 MCP 图片传输只处理选中的帧，证据 JPEG 仍由 Monitor 编码。帧时间和原始采集区域尺寸随历史图返回。
 
 时间比较使用同机的 Windows 系统启动后时钟。Client 优先使用低级鼠标事件携带的时间，统一其位宽后与采集时钟对齐。采集 worker 记录像素拷贝的起止，使用拷贝完成时间判定前帧，另保留时钟分辨率带来的安全余量。使用同一上下文中严格早于事件、且在容差内的最近帧。同一时钟刻度内或跨越点击的帧归为不确定。MCP 响应时间、图像编码完成时间和报告生成时间不参与匹配。 [鼠标事件时间](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msllhookstruct) · [Windows 时钟与分辨率](https://learn.microsoft.com/en-us/windows/win32/sysinfo/windows-time)
 

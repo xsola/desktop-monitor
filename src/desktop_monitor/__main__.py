@@ -45,7 +45,12 @@ def main(*, project_root: Path | None = None):
                 metavar="SECONDS",
                 help="Stop after this many seconds. By default, record until Ctrl+C.",
             )
-            command.add_argument("--fps", type=int, choices=range(1, 16), default=12)
+            command.add_argument(
+                "--fps",
+                type=int,
+                choices=range(1, 16),
+                help="Override the Desktop MCP target FPS for this session.",
+            )
             command.add_argument("--mcp-python", default=sys.executable)
             command.add_argument(
                 "--mcp-script", type=Path, help="Override automatic Desktop MCP discovery."

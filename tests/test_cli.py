@@ -80,11 +80,13 @@ def test_capture_rejects_secondary_and_cross_display_windows():
             with pytest.raises(mcp_capture.CaptureError, match="primary display"):
                 await capture.start(123, rectangle, 12)
         assert [name for name, _ in requests] == ["list_displays", "list_displays"]
-        await capture.start(123, (50, 20, 120, 150), 12)
+        await capture.start(123, (50, 20, 120, 150), 8)
         assert requests[-1][1]["display_id"] == "primary"
-        await capture.start(None, (0, 0, 1000, 800), 12)
+        assert requests[-1][1]["fps"] == 8
+        await capture.start(None, (0, 0, 1000, 800), None)
         assert requests[-1][1]["region"] == {"x": 0, "y": 0, "width": 1000, "height": 800}
         assert "window_id" not in requests[-1][1]
+        assert "fps" not in requests[-1][1]
 
     asyncio.run(check())
 
