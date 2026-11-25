@@ -1,0 +1,71 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+from openai import AsyncOpenAI
+
+from desktop_monitor.server.llm import VISION, Model, ModelFailure, ModelSettings, Visual
+from desktop_monitor.server.storage import Storage
+
+
+def test_openai_compatible_image_request_and_usage(tmp_path):
+    async def exercise():
+        store = Storage(tmp_path)
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            assert request.url.path == "/chat/completions"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "test",
+                    "model": "deepseek-flash",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {"verdict": "inconclusive", "observation": "test"}
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                },
+            )
+
+        settings = ModelSettings(max_attempts=2, final_attempts=1)
+        model = Model(store, demo=True, settings=settings)
+        model.demo = False
+        model.model = "deepseek-flash"
+        model.client = AsyncOpenAI(
+            api_key="testing-placeholder",
+            base_url="https://example.invalid",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+            max_retries=0,
+        )
+        try:
+            result = await model.ask("s1", Visual, VISION, {"question": "Q"}, image=b"\x89PNG-test")
+            assert result.verdict == "inconclusive"
+            payload = requests[0]
+            assert payload["model"] == "deepseek-flash"
+            assert payload["thinking"]["type"] == "disabled"
+            assert payload["response_format"] == {"type": "json_object"}
+            assert payload["messages"][1]["content"][1]["image_url"]["url"].startswith(
+                "data:image/png;base64,"
+            )
+            assert store.usage("s1") == (1, 15)
+            with pytest.raises(ModelFailure, match="budget"):
+                await model.ask("s1", Visual, VISION, {"question": "Q"})
+            assert len(requests) == 1
+        finally:
+            await model.close()
+            store.db.close()
+
+    asyncio.run(exercise())
