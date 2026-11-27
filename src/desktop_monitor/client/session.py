@@ -172,7 +172,10 @@ async def record(
                                 packets.append(await processor.flush())
                             packets.flush()
                             next_packet = now + 5000
-                except (KeyboardInterrupt, asyncio.CancelledError):
+                except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+                    if isinstance(exc, asyncio.CancelledError):
+                        # Clear the handled stop request before the MCP task group exits.
+                        asyncio.current_task().uncancel()
                     print("Recording stopped. Finalizing the report…", file=sys.stderr, flush=True)
                 now = ticks()
                 if idle_since is not None and now > idle_since:

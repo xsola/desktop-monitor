@@ -135,6 +135,7 @@ def test_record_duration_is_optional_and_manual_stop_finalizes(monkeypatch, dura
         @asynccontextmanager
         async def mcp(*args, **kwargs):
             yield Capture()
+            assert asyncio.current_task().cancelling() == 0
 
         monkeypatch.setattr(
             client_session, "sys", SimpleNamespace(platform="win32", stderr=sys.stderr)
