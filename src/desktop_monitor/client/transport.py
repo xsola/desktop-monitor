@@ -29,6 +29,7 @@ class Transport:
         self.headers = {"Authorization": f"Bearer {token}"} if token else {}
         self.cache = cache
         self.capture = uuid4().hex
+        self.clock = None
         self.session = None
         self.outbox = deque()
         self.seq = 0
@@ -73,7 +74,8 @@ class Transport:
             {
                 "type": "activity.digest",
                 "seq": self.seq,
-                "activities": [activity.model_dump() for activity in items],
+                "activities": [activity.model_dump(exclude_none=True) for activity in items],
+                **({"clock": self.clock.model_dump()} if self.clock else {}),
             }
         )
         self.changed.set()

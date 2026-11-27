@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from desktop_monitor.applications import application_identity
 from desktop_monitor.protocol import Activity, Digest
 
 
@@ -28,7 +29,7 @@ class Storage:
               seen REAL NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
               state TEXT NOT NULL DEFAULT 'recording', dropped INTEGER NOT NULL DEFAULT 0,
               interrupted INTEGER NOT NULL DEFAULT 0,
-              report TEXT, markdown TEXT
+              report TEXT, markdown TEXT, recorded_at_ms INTEGER, utc_offset_minutes INTEGER
             );
             CREATE TABLE IF NOT EXISTS packets (
               session TEXT, seq INTEGER, digest TEXT, PRIMARY KEY(session, seq)
@@ -49,6 +50,12 @@ class Storage:
               session TEXT PRIMARY KEY, attempts INTEGER, tokens INTEGER
             );
         """)
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(sessions)")}
+        with self.db:
+            if "recorded_at_ms" not in columns:
+                self.db.execute("ALTER TABLE sessions ADD COLUMN recorded_at_ms INTEGER")
+            if "utc_offset_minutes" not in columns:
+                self.db.execute("ALTER TABLE sessions ADD COLUMN utc_offset_minutes INTEGER")
 
     def start(self, capture_id: str) -> sqlite3.Row:
         now = time.time()
@@ -73,7 +80,7 @@ class Storage:
         return self.db.execute("SELECT id FROM sessions WHERE state != 'ready'").fetchall()
 
     def ingest(self, session: str, packet: Digest) -> int:
-        digest = hashlib.sha256(packet.model_dump_json().encode()).hexdigest()
+        digest = hashlib.sha256(packet.model_dump_json(exclude_none=True).encode()).hexdigest()
         with self.db:
             row = self.session(session)
             if packet.seq <= row["seq"]:
@@ -85,6 +92,16 @@ class Storage:
                 return row["seq"]
             if row["state"] != "recording" or packet.seq != row["seq"] + 1:
                 raise ValueError("Unexpected sequence or recording state.")
+            if packet.clock:
+                clock = packet.clock
+                saved_clock = row["recorded_at_ms"], row["utc_offset_minutes"]
+                if saved_clock == (None, None):
+                    self.db.execute(
+                        "UPDATE sessions SET recorded_at_ms=?,utc_offset_minutes=? WHERE id=?",
+                        (clock.recorded_at_ms, clock.utc_offset_minutes, session),
+                    )
+                elif saved_clock != (clock.recorded_at_ms, clock.utc_offset_minutes):
+                    raise ValueError("Conflicting recording clock.")
             try:
                 self.db.executemany(
                     "INSERT INTO activities VALUES(?,?,?,?)",
@@ -114,7 +131,14 @@ class Storage:
             "SELECT rowid,received,body FROM activities WHERE session=? AND rowid>? ORDER BY rowid LIMIT ?",
             (session, after, limit),
         )
-        return [Received(row[0], row[1], Activity.model_validate_json(row[2])) for row in rows]
+        result = []
+        for row in rows:
+            activity = Activity.model_validate_json(row[2])
+            if activity.context is None:
+                app, context = application_identity(activity.app)
+                activity = activity.model_copy(update={"app": app, "context": context})
+            result.append(Received(row[0], row[1], activity))
+        return result
 
     def batches(self, session: str):
         return self._results("batches", session)
@@ -143,6 +167,11 @@ class Storage:
             "SELECT body FROM evidence WHERE session=? AND id=?", (session, evidence_id)
         ).fetchone()
         return bytes(row[0]) if row else None
+
+    def evidence_ids(self, session: str) -> set[str]:
+        return {
+            row[0] for row in self.db.execute("SELECT id FROM evidence WHERE session=?", (session,))
+        }
 
     def update_segment(self, session: str, cutoff: int, body: dict) -> None:
         with self.db:

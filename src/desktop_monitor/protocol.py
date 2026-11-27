@@ -26,6 +26,7 @@ class Activity(WireModel):
     source_step_range: list[int] = Field(min_length=2, max_length=2)
     count: int = Field(ge=1)
     detail: ShortText = ""
+    context: ShortText | None = None
     urgent: bool = False
     evidence: list[Evidence] = Field(default_factory=list, max_length=2)
 
@@ -50,10 +51,16 @@ class Start(WireModel):
     capture_id: Id
 
 
+class RecordingClock(WireModel):
+    recorded_at_ms: int = Field(ge=0, le=253402128000000)
+    utc_offset_minutes: int = Field(ge=-14 * 60, le=14 * 60)
+
+
 class Digest(WireModel):
     type: Literal["activity.digest"]
     seq: int = Field(ge=1)
     activities: list[Activity] = Field(min_length=1, max_length=MAX_PACKET_ACTIVITIES)
+    clock: RecordingClock | None = None
 
 
 class Finished(WireModel):

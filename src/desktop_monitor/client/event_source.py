@@ -2,12 +2,15 @@ import asyncio
 import ctypes
 from ctypes import wintypes
 from dataclasses import replace
+from functools import lru_cache
 from threading import Event, Thread
 
 import win32api
 import win32con
 import win32gui
+import win32process
 
+from desktop_monitor.applications import application_identity
 from desktop_monitor.client.display import contains_window
 from desktop_monitor.client.preprocess import Input
 
@@ -17,6 +20,16 @@ KERNEL.GetTickCount64.restype = ctypes.c_ulonglong
 KERNEL.GetCurrentThreadId.restype = wintypes.DWORD
 KERNEL.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 KERNEL.GetModuleHandleW.restype = wintypes.HMODULE
+KERNEL.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+KERNEL.OpenProcess.restype = wintypes.HANDLE
+KERNEL.CloseHandle.argtypes = [wintypes.HANDLE]
+KERNEL.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+KERNEL.QueryFullProcessImageNameW.restype = wintypes.BOOL
 USER.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 USER.GetAsyncKeyState.argtypes = [ctypes.c_int]
 USER.GetAsyncKeyState.restype = ctypes.c_short
@@ -148,6 +161,30 @@ def foreground_primary():
     return None
 
 
+@lru_cache(maxsize=128)
+def _executable(window, pid):
+    handle = KERNEL.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ""
+    try:
+        path = ctypes.create_unicode_buffer(32768)
+        length = wintypes.DWORD(len(path))
+        return (
+            path.value
+            if KERNEL.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(length))
+            else ""
+        )
+    finally:
+        KERNEL.CloseHandle(handle)
+
+
+def window_application(window):
+    _, pid = win32process.GetWindowThreadProcessId(window)
+    return application_identity(
+        win32gui.GetWindowText(window), _executable(window, pid), win32gui.GetClassName(window)
+    )
+
+
 class EventSource:
     def __init__(self, window, loop):
         self.window = window
@@ -192,11 +229,11 @@ class EventSource:
             return None
         name = win32gui.GetClassName(hit).lower()
         target = hit if hit != window and name in _SAFE_CONTROLS else None
-        app = win32gui.GetWindowText(window) or win32gui.GetClassName(window)
+        app, context = window_application(window)
         tick = event_tick(event.time)
         if msg in _BUTTONS:
             kind, button = _BUTTONS[msg]
-            return Input(tick, kind, button, target, point, window=window, app=app)
+            return Input(tick, kind, button, target, point, window=window, app=app, context=context)
         if msg == 0x20A:
             delta = ctypes.c_short(event.data >> 16).value
             if delta:
@@ -209,6 +246,7 @@ class EventSource:
                     max(1, abs(delta) // 120),
                     window=window,
                     app=app,
+                    context=context,
                 )
         return None
 
@@ -248,8 +286,8 @@ class EventSource:
                 return None
             raw = self._keyboard(message, address)
             if raw is not None:
-                app = win32gui.GetWindowText(window) or win32gui.GetClassName(window)
-                return replace(raw, window=window, app=app)
+                app, context = window_application(window)
+                return replace(raw, window=window, app=app, context=context)
             return None
 
         def route(convert, code, message, address):

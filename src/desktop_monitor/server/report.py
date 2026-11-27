@@ -1,7 +1,8 @@
 import html
 from collections import Counter
-from datetime import UTC, datetime
-from math import ceil
+from datetime import UTC, datetime, timedelta, timezone
+
+from desktop_monitor.applications import SYSTEM_SURFACES
 
 ACTIVITY_LABELS = {
     "click": "点击",
@@ -19,28 +20,70 @@ RISK_LABELS = {
 }
 
 
-def report_groups(activities, batches, segments):
+def report_groups(activities, batches, available, reviewed):
     confirmed = {
         item for batch in batches if batch["state"] == "analyzed" for item in batch["activity_ids"]
+    }
+    flagged = {
+        ref
+        for batch in batches
+        for finding in batch["findings"]
+        if finding["risk"] in {"low", "medium", "high"}
+        for ref in finding["activity_ids"]
+    }
+    protected_ids = {
+        ref
+        for batch in batches
+        for finding in batch["findings"]
+        if finding["risk"] in {"medium", "high"}
+        for ref in finding["activity_ids"]
     }
     source_groups = []
     for activity in activities:
         if activity.activity_id not in confirmed or activity.kind not in ACTIVITY_LABELS:
             continue
         if (
-            not source_groups
-            or activity.app != source_groups[-1][-1].app
-            or activity.start_ms - source_groups[-1][0].start_ms >= 120_000
+            activity.app in SYSTEM_SURFACES
+            and not activity.urgent
+            and activity.activity_id not in protected_ids
+        ):
+            continue
+        previous = source_groups[-1][-1] if source_groups else None
+        if (
+            previous is None
+            or activity.app != previous.app
+            or (activity.app == "未识别应用" and activity.context != previous.context)
+            or activity.start_ms - previous.end_ms >= 120_000
         ):
             source_groups.append([])
         source_groups[-1].append(activity)
-    width = max(1, ceil(len(source_groups) / 16))
+    episodes = []
+    latest_by_app = {}
+    for items in source_groups:
+        app = items[0].app
+        contexts = {item.context for item in items if item.context}
+        protected = any(item.urgent or item.activity_id in protected_ids for item in items)
+        previous = latest_by_app.get(app)
+        if (
+            previous
+            and not protected
+            and not previous["protected"]
+            and items[0].start_ms - previous["runs"][-1][-1].end_ms
+            <= (120_000 if contexts else 60_000)
+            and (contexts & previous["contexts"] or not (contexts or previous["contexts"]))
+        ):
+            previous["runs"].append(items)
+            previous["contexts"].update(contexts)
+        else:
+            episode = {"runs": [items], "contexts": contexts, "protected": protected}
+            episodes.append(episode)
+            latest_by_app[app] = episode
+
     groups = []
-    attachments = {ref for segment in segments for ref in segment["attachments"]}
-    for index in range(0, len(source_groups), width):
-        items = [item for group in source_groups[index : index + width] for item in group]
-        applications = list(dict.fromkeys(item.app for item in items if item.app))
-        application = "、".join(app[:90] for app in applications[:3]) or "桌面"
+    for episode in episodes:
+        runs = episode["runs"]
+        items = [item for run in runs for item in run]
+        application = items[0].app
         kinds = Counter()
         for item in items:
             kinds[ACTIVITY_LABELS[item.kind]] += item.count
@@ -52,19 +95,43 @@ def report_groups(activities, batches, segments):
             and (source_ids := [item for item in batch["activity_ids"] if item in confirmed])
             and len(ids.intersection(source_ids)) > len(source_ids) / 2
         ]
-        refs = [ref for item in items for ref in item.evidence if ref.evidence_id in attachments]
-        evidence = next((ref for ref in refs if ref.phase == "after"), refs[0] if refs else None)
+        start, end = min(item.start_ms for item in items), max(item.end_ms for item in items)
+        refs = sorted(
+            ((item, ref) for item in items for ref in item.evidence),
+            key=lambda pair: (
+                pair[1].evidence_id not in reviewed,
+                pair[0].activity_id not in flagged,
+                pair[1].phase != "after",
+                abs(2 * pair[1].captured_ms - start - end),
+            ),
+        )
+        evidence = next((ref for _, ref in refs if ref.evidence_id in available), None)
+        contexts = list(dict.fromkeys(item.context for item in items if item.context))
+        actions = list(
+            dict.fromkeys(
+                f"{ACTIVITY_LABELS[item.kind]} {item.detail}"
+                for item in items
+                if item.detail and item.kind in {"shortcut", "scroll"}
+            )
+        )
         groups.append(
             {
                 "id": f"g{len(groups) + 1}",
                 "application": application,
-                "start_ms": min(item.start_ms for item in items),
-                "end_ms": max(item.end_ms for item in items),
+                "start_ms": start,
+                "end_ms": end,
+                "ranges": [
+                    [min(item.start_ms for item in run), max(item.end_ms for item in run)]
+                    for run in runs
+                ],
                 "activities": dict(kinds),
                 "summaries": summaries[:3],
-                "title": "界面操作",
+                "contexts": contexts[:4],
+                "actions": actions[:8],
+                "title": f"{application} 中的活动",
                 "description": "观察到" + "、".join(kinds) + "。",
                 "attachment": evidence.model_dump() if evidence else None,
+                "candidates": [ref.model_dump() for _, ref in refs[:2]] if not evidence else [],
             }
         )
     return groups
@@ -78,6 +145,13 @@ def _cell(value) -> str:
 
 
 def build_report(session, record, activities, batches, segments, narrative, usage):
+    clock = record["recorded_at_ms"]
+    if clock is None:
+        recorded_at = datetime.fromtimestamp(record["created"], UTC).astimezone()
+    else:
+        offset = timezone(timedelta(minutes=record["utc_offset_minutes"]))
+        recorded_at = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=clock)
+        recorded_at = recorded_at.astimezone(offset)
     processed = {}
     for batch in batches:
         processed.update(dict.fromkeys(batch["activity_ids"], batch["state"]))
@@ -91,9 +165,10 @@ def build_report(session, record, activities, batches, segments, narrative, usag
             if key not in seen_findings:
                 seen_findings.add(key)
                 findings.append(finding)
+    reader_findings = narrative.get("reader_findings", findings)
     risk_levels = {"normal": 0, "low": 1, "medium": 2, "high": 3}
     resolved_risk = max(
-        [narrative["risk"], *(finding["risk"] for finding in findings)],
+        [narrative["risk"], *(finding["risk"] for finding in reader_findings)],
         key=lambda risk: risk_levels.get(risk, -1),
     )
     counts = {
@@ -111,6 +186,25 @@ def build_report(session, record, activities, batches, segments, narrative, usag
     attachments = {}
     for segment in segments:
         attachments.update(segment["attachments"])
+    entries = [
+        {
+            key: group[key]
+            for key in (
+                "id",
+                "application",
+                "start_ms",
+                "end_ms",
+                "ranges",
+                "title",
+                "description",
+                "attachment",
+            )
+        }
+        for group in narrative.get("groups", [])
+    ]
+    attachments.update(
+        {entry["attachment"]["evidence_id"]: True for entry in entries if entry["attachment"]}
+    )
     timeline = []
     for activity in activities:
         activity_risk = max(
@@ -130,19 +224,21 @@ def build_report(session, record, activities, batches, segments, narrative, usag
         )
     return {
         "session_id": session,
-        "recorded_at": datetime.fromtimestamp(record["created"], UTC).isoformat(),
+        "recorded_at": recorded_at.isoformat(),
+        "clock_source": "client" if clock is not None else "session_created",
         "duration_ms": max((a.end_ms for a in activities), default=0),
         "risk": risk,
         "overview": narrative["overview"],
-        "entries": [
-            {key: value for key, value in group.items() if key not in {"summaries", "activities"}}
-            for group in narrative.get("groups", [])
-        ],
+        "entries": entries,
         "recommendation": narrative.get("recommendation", ""),
         "findings": findings,
+        "reader_findings": reader_findings,
         "timeline": timeline,
         "segments": segments,
-        "visual_reviews": [item for batch in batches for item in batch["visual"]],
+        "visual_reviews": [
+            *(item for batch in batches for item in batch["visual"]),
+            *narrative.get("visual", []),
+        ],
         "partial": partial,
         "coverage": {
             **counts,
@@ -157,10 +253,18 @@ def build_report(session, record, activities, batches, segments, narrative, usag
 
 
 def render(report: dict) -> str:
+    start = datetime.fromisoformat(report["recorded_at"])
+    offset = start.strftime("%z")
+    zone = f"UTC{offset[:3]}:{offset[3:]}" if offset else "当地时间"
+
+    def time_at(ms):
+        value = start + timedelta(milliseconds=ms)
+        return value.strftime("%H:%M:%S" if value.date() == start.date() else "%Y-%m-%d %H:%M:%S")
+
     lines = [
         "# Desktop Monitor 审查报告",
         "",
-        f"审查时段：{report['recorded_at']}，记录跨度 {report['duration_ms'] / 1000:.1f} 秒",
+        f"审查时段：{start:%Y-%m-%d %H:%M:%S} – {time_at(report['duration_ms'])}（{zone}）",
         f"整体风险等级：{RISK_LABELS[report['risk']]}",
         "",
         "## 会话信息",
@@ -179,8 +283,10 @@ def render(report: dict) -> str:
         "## 异常发现",
         "",
     ]
-    if report["findings"]:
-        lines += [f"- **{RISK_LABELS[f['risk']]}** {_cell(f['text'])}" for f in report["findings"]]
+    if report["reader_findings"]:
+        lines += [
+            f"- **{RISK_LABELS[f['risk']]}** {_cell(f['text'])}" for f in report["reader_findings"]
+        ]
     else:
         lines += ["已确认活动中未发现可确认的异常。"]
     lines += [
@@ -192,14 +298,15 @@ def render(report: dict) -> str:
     ]
     for entry in report["entries"]:
         ref = entry["attachment"]
+        ranges = "<br>".join(f"{time_at(begin)}–{time_at(end)}" for begin, end in entry["ranges"])
         attachment = (
             f'<img src="evidence/{ref["evidence_id"]}" width="320" alt="活动截图">'
-            f"<br>{ref['captured_ms'] / 1000:.2f}s"
+            f"<br>{time_at(ref['captured_ms'])}"
             if ref
             else ""
         )
         lines.append(
-            f"| {entry['start_ms'] / 1000:.2f}s–{entry['end_ms'] / 1000:.2f}s "
+            f"| {ranges} "
             f"| {_cell(entry['application'])} | {_cell(entry['title'])} "
             f"| {_cell(entry['description'])} | {attachment} |"
         )

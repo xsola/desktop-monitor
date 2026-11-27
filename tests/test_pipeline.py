@@ -3,17 +3,21 @@ import json
 import socket
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
+from desktop_monitor.applications import application_identity
 from desktop_monitor.client.preprocess import EvidenceCache, Input, Preprocess
 from desktop_monitor.client.session import PacketBuffer, demo
 from desktop_monitor.client.transport import export_report
-from desktop_monitor.protocol import Activity, Digest
+from desktop_monitor.protocol import Activity, Digest, Evidence, RecordingClock
 from desktop_monitor.server.api import create_app
+from desktop_monitor.server.report import build_report, render, report_groups
 from desktop_monitor.server.session import Policy
+from desktop_monitor.server.storage import Storage
 
 
 def test_demo_over_real_websocket_and_http(tmp_path):
@@ -147,3 +151,84 @@ def test_packet_buffer_sends_at_15_seconds_or_64_activities():
     buffer.append([activity])
     assert len(sent[0].activities) == 64
     assert not buffer.due(15_000, None)
+
+
+def test_report_normalizes_apps_merges_related_visits_and_reuses_saved_evidence(tmp_path):
+    assert application_identity("Long unrelated title", r"C:\Apps\chrome.exe") == (
+        "Chrome",
+        "Long unrelated title",
+    )
+    assert application_identity("Notes - Visual Studio Code") == ("VS Code", "Notes")
+    activity = [
+        Activity(
+            activity_id=f"a{i}",
+            kind="click",
+            app=app,
+            start_ms=tick,
+            end_ms=tick + 500,
+            source_step_range=[i, i],
+            count=1,
+            evidence=[Evidence(evidence_id="saved", phase="after", captured_ms=tick + 600)]
+            if i == 4
+            else [],
+        )
+        for i, (app, tick) in enumerate(
+            [
+                ("Long topic - Google Chrome", 500),
+                ("Shell_TrayWnd", 1_100),
+                ("Notes - Visual Studio Code", 2_000),
+                ("Long topic - Google Chrome", 3_000),
+            ],
+            1,
+        )
+    ]
+    store = Storage(tmp_path)
+    try:
+        session = store.start("replay")["id"]
+        start = datetime(2026, 1, 1, 23, 59, 58, tzinfo=timezone(timedelta(hours=8)))
+        packet = Digest(
+            type="activity.digest",
+            seq=1,
+            activities=activity,
+            clock=RecordingClock(
+                recorded_at_ms=int(start.timestamp() * 1000), utc_offset_minutes=480
+            ),
+        )
+        assert store.ingest(session, packet) == store.ingest(session, packet) == 1
+        stored = [row.activity for row in store.activities(session)]
+        store.put_evidence(session, "saved", b"sample")
+        batches = [
+            {
+                "state": "analyzed",
+                "activity_ids": [a.activity_id for a in stored],
+                "summary": "Recorded activity",
+                "findings": [],
+                "visual": [],
+            }
+        ]
+        groups = report_groups(stored, batches, store.evidence_ids(session), set())
+        assert [group["application"] for group in groups] == ["Chrome", "VS Code"]
+        assert groups[0]["ranges"] == [[500, 1000], [3000, 3500]]
+        assert groups[0]["attachment"]["evidence_id"] == "saved"
+        report = build_report(
+            session,
+            store.session(session),
+            stored,
+            batches,
+            [],
+            {
+                "groups": groups,
+                "overview": "",
+                "risk": "normal",
+                "findings": [],
+            },
+            (0, 0),
+        )
+        assert report["recorded_at"] == "2026-01-01T23:59:58+08:00"
+        assert report["clock_source"] == "client"
+        markdown = render(report)
+        assert "23:59:58–23:59:59<br>2026-01-02 00:00:01" in markdown
+        assert "UTC+08:00" in markdown
+        assert '<img src="evidence/saved"' in markdown
+    finally:
+        store.db.close()

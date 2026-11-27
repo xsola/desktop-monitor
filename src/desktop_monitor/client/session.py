@@ -1,15 +1,26 @@
 import asyncio
 import io
 import sys
+import time
+from datetime import datetime
 
 from PIL import Image
 
+from desktop_monitor.applications import application_identity
 from desktop_monitor.client.mcp_capture import MCP, CaptureError
 from desktop_monitor.client.preprocess import EvidenceCache, Preprocess
 from desktop_monitor.client.transport import Transport
-from desktop_monitor.protocol import MAX_PACKET_ACTIVITIES, Activity
+from desktop_monitor.protocol import MAX_PACKET_ACTIVITIES, Activity, RecordingClock
 
 PACKET_INTERVAL_MS = 15_000
+
+
+def recording_clock():
+    stamp = time.time_ns() // 1_000_000
+    offset = datetime.fromtimestamp(stamp / 1000).astimezone().utcoffset()
+    return RecordingClock(
+        recorded_at_ms=stamp, utc_offset_minutes=int(offset.total_seconds() // 60)
+    )
 
 
 class PacketBuffer:
@@ -48,6 +59,7 @@ async def demo(server, *, image_config=None):
     with Image.new("RGB", (96, 64), "#223b5e") as image:
         image.save(png, "PNG")
     async with cache, Transport.open(server, cache) as transport:
+        transport.clock = recording_clock()
         ref = cache.put(({"frame_id": "demo", "ended_ms": 950}, png.getvalue()), "after", 0)
         transport.enqueue(
             [
@@ -95,7 +107,9 @@ async def record(
             capture_size=(cache.image_config.max_width, cache.image_config.max_height),
         ) as capture:
             start = ticks()
-            processor = Preprocess(title, start, capture, cache)
+            transport.clock = recording_clock()
+            initial_app, initial_context = application_identity(title)
+            processor = Preprocess(initial_app, start, capture, cache)
             packets = PacketBuffer(transport, ticks)
             last_input = start
             idle_since = None
@@ -105,7 +119,7 @@ async def record(
             retry_at = 0
             active_window = None
 
-            async def boundary(now, detail, app=None):
+            async def boundary(now, detail, app=None, context=None):
                 nonlocal idle_since
                 if idle_since is not None and now > idle_since:
                     packets.append(await processor.add("idle", "", None, idle_since, now))
@@ -115,6 +129,7 @@ async def record(
                 packets.flush()
                 if app:
                     processor.app = app[:200]
+                    processor.context = context
                 packets.append(await processor.add("window_change", detail, None, now, now))
                 packets.append(await processor.flush(now))
 
@@ -136,7 +151,10 @@ async def record(
                                 )
                             if current is not None:
                                 await boundary(
-                                    now, "开始观察主屏" if window is None else "进入目标窗口", title
+                                    now,
+                                    "开始观察主屏" if window is None else "进入目标窗口",
+                                    initial_app,
+                                    initial_context,
                                 )
                             active_window = None
                             bounds = current
@@ -153,12 +171,12 @@ async def record(
                         except TimeoutError:
                             raw = None
                         if raw and bounds and raw.tick >= start:
-                            if (
-                                window is None
-                                and raw.window is not None
-                                and raw.window != active_window
+                            if raw.window is not None and (
+                                raw.window != active_window
+                                or raw.app != processor.app
+                                or raw.context != processor.context
                             ):
-                                await boundary(raw.tick, "切换操作窗口", raw.app)
+                                await boundary(raw.tick, "切换操作上下文", raw.app, raw.context)
                                 active_window = raw.window
                             if idle_since is not None and raw.tick > idle_since:
                                 packets.append(

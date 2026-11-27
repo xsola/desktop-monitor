@@ -1,6 +1,6 @@
 # Desktop Monitor
 
-Desktop Monitor 将用户主动录制的 Windows 桌面操作整理为任务级时间线，生成带可用截图的 Markdown 报告，并将详细活动导出为 JSON。客户端将候选图暂存本地，仅在服务端需要视觉核验时上传。
+Desktop Monitor 将用户主动录制的 Windows 桌面操作按应用和任务归并，以录制地当地时间生成带截图的 Markdown 报告，并将详细活动导出为 JSON。客户端将候选图暂存本地，仅在服务端需要视觉核验时上传。
 
 ## 录制 Windows 主屏并用 DeepSeek 生成报告
 

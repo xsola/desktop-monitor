@@ -22,6 +22,7 @@ class Input:
     count: int = 1
     window: int | None = None
     app: str = ""
+    context: str | None = None
 
 
 class EvidenceCache:
@@ -118,6 +119,7 @@ class EvidenceCache:
 class Preprocess:
     def __init__(self, app, start, capture, cache):
         self.app = app[:200]
+        self.context = None
         self.start = start
         self.capture = capture
         self.cache = cache
@@ -217,6 +219,7 @@ class Preprocess:
             activity_id=f"a{self.number}",
             kind=kind,
             app=self.app,
+            context=self.context,
             detail=detail[:200],
             start_ms=begin - self.start,
             end_ms=end - self.start,
