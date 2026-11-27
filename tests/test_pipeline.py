@@ -15,8 +15,10 @@ from desktop_monitor.client.session import PacketBuffer, demo
 from desktop_monitor.client.transport import export_report
 from desktop_monitor.protocol import Activity, Digest, Evidence, RecordingClock
 from desktop_monitor.server.api import create_app
+from desktop_monitor.server.llm import ReportEdit, ReportEntry
+from desktop_monitor.server.prompt_text import triage_input
 from desktop_monitor.server.report import build_report, render, report_groups
-from desktop_monitor.server.session import Policy
+from desktop_monitor.server.session import Live, Policy, Sessions
 from desktop_monitor.server.storage import Storage
 
 
@@ -153,7 +155,110 @@ def test_packet_buffer_sends_at_15_seconds_or_64_activities():
     assert not buffer.due(15_000, None)
 
 
-def test_report_normalizes_apps_merges_related_visits_and_reuses_saved_evidence(tmp_path):
+def test_triage_keeps_exact_sources_outside_the_text():
+    rows = [
+        Activity(
+            activity_id=f"raw-{i}",
+            kind="scroll",
+            app="Chrome",
+            context="Video",
+            start_ms=i * 1000,
+            end_ms=i * 1000,
+            source_step_range=[i, i],
+            count=2,
+            detail="down",
+            evidence=[
+                Evidence(evidence_id=f"saved-{i}", phase="before", captured_ms=i * 1000 - 50)
+            ],
+        )
+        for i in range(1, 4)
+    ]
+    text, mapping, evidence = triage_input(rows, [], {"saved-2", "saved-3"})
+    assert mapping == {"1": ["raw-1", "raw-2", "raw-3"]}
+    assert evidence["e1"][1].evidence_id == "saved-2"
+    assert "[Chrome · Video]" in text and "×6" in text and "区间代表" in text
+    assert all(key not in text for key in ("raw-", "saved-", "source_step_range", "1950"))
+
+
+def test_triage_aggregates_ordinary_left_clicks_with_different_frames():
+    items = [
+        Activity(
+            activity_id=f"a{i}",
+            kind="click",
+            app="VS Code",
+            context="README",
+            start_ms=tick,
+            end_ms=tick + 50,
+            source_step_range=[i, i],
+            count=1,
+            detail="left",
+            urgent=i == 3,
+            evidence=[Evidence(evidence_id=f"saved-{i}", phase="before", captured_ms=tick - 100)],
+        )
+        for i, tick in enumerate((1000, 8300, 9000), 1)
+    ]
+    text, rows, images = triage_input(items, [], None)
+    assert rows == {"1": ["a1", "a2"], "2": ["a3"]}
+    assert "左键点击 ×2。图 e1（区间代表，某次操作前）" in text
+    assert [ref.evidence_id for _, ref in images.values()] == ["saved-1", "saved-3"]
+
+
+@pytest.mark.parametrize("second_app", ["VS Code", "Chrome"])
+def test_final_editor_can_merge_only_allowed_neighbors(tmp_path, second_app):
+    class Model:
+        vision_enabled = False
+
+        async def ask(self, *args, user_text, **kwargs):
+            assert ("可合并边界 1+2" in user_text) is (second_app == "VS Code")
+            return ReportEdit(
+                overview=["Checked project docs"],
+                entries=[ReportEntry(rows=["1", "2"], title="Docs", description="Viewed docs")],
+                recommendation="None",
+            )
+
+    activities = [
+        Activity(
+            activity_id=f"a{i}",
+            kind="scroll",
+            app=app,
+            context=context,
+            start_ms=i * 1000,
+            end_ms=i * 1000,
+            source_step_range=[i, i],
+            count=1,
+        )
+        for i, (app, context) in enumerate([("VS Code", "README"), (second_app, "Guide")], 1)
+    ]
+    store = Storage(tmp_path)
+    try:
+        result = asyncio.run(
+            Sessions(store, Model()).edit_report(
+                "test",
+                Live(),
+                activities,
+                [
+                    {
+                        "state": "analyzed",
+                        "activity_ids": ["a1", "a2"],
+                        "summary": "Looked at docs",
+                        "visual": [],
+                        "findings": [],
+                    }
+                ],
+                [],
+            )
+        )
+        groups = result["groups"]
+        if second_app == "VS Code":
+            assert len(groups) == 1
+            assert (groups[0]["start_ms"], groups[0]["end_ms"]) == (1000, 2000)
+        else:
+            assert [group["application"] for group in groups] == ["VS Code", "Chrome"]
+    finally:
+        store.db.close()
+
+
+def test_report_keeps_app_visits_separate_and_reuses_saved_evidence(tmp_path):
     assert application_identity("Long unrelated title", r"C:\Apps\chrome.exe") == (
         "Chrome",
         "Long unrelated title",
@@ -207,9 +312,8 @@ def test_report_normalizes_apps_merges_related_visits_and_reuses_saved_evidence(
             }
         ]
         groups = report_groups(stored, batches, store.evidence_ids(session), set())
-        assert [group["application"] for group in groups] == ["Chrome", "VS Code"]
-        assert groups[0]["ranges"] == [[500, 1000], [3000, 3500]]
-        assert groups[0]["attachment"]["evidence_id"] == "saved"
+        assert [group["application"] for group in groups] == ["Chrome", "VS Code", "Chrome"]
+        assert groups[2]["attachment"]["evidence_id"] == "saved"
         report = build_report(
             session,
             store.session(session),
@@ -226,8 +330,14 @@ def test_report_normalizes_apps_merges_related_visits_and_reuses_saved_evidence(
         )
         assert report["recorded_at"] == "2026-01-01T23:59:58+08:00"
         assert report["clock_source"] == "client"
+        assert [row["ranges"] for row in report["entries"]] == [
+            [[500, 1000]],
+            [[2000, 2500]],
+            [[3000, 3500]],
+        ]
         markdown = render(report)
-        assert "23:59:58–23:59:59<br>2026-01-02 00:00:01" in markdown
+        assert "| 23:59:58–23:59:59 | Chrome |" in markdown
+        assert "| 2026-01-02 00:00:01–2026-01-02 00:00:01 | Chrome |" in markdown
         assert "UTC+08:00" in markdown
         assert '<img src="evidence/saved"' in markdown
     finally:

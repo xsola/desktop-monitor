@@ -17,7 +17,14 @@ from desktop_monitor.server.llm import (
     Triage,
     Visual,
 )
-from desktop_monitor.server.report import build_report, render, report_groups
+from desktop_monitor.server.prompt_text import (
+    PHASE,
+    finding_lines,
+    line,
+    triage_input,
+    visual_input,
+)
+from desktop_monitor.server.report import build_report, can_merge_rows, render, report_groups
 
 LOG = logging.getLogger(__name__)
 
@@ -129,27 +136,39 @@ class Sessions:
             live.awaiting_evidence.pop(evidence_id, None)
 
     async def analyze(self, session, live, items, memory) -> dict:
-        ids = {a.activity_id for a in items}
-        refs = {ref.evidence_id: (a, ref) for a in items for ref in a.evidence}
         result = {
             "activity_ids": [a.activity_id for a in items],
             "findings": [],
             "visual": [],
             "summary": "",
             "state": "analyzed",
+            "apps": list(
+                dict.fromkeys(a.app for a in items if a.kind not in {"idle", "window_change"})
+            ),
         }
         if all(a.kind == "idle" and not a.evidence for a in items):
             return {**result, "state": "passive", "summary": "期间未观察到有效输入。"}
-        payload = {"activities": [a.model_dump() for a in items], "working_memory": memory}
+        available = None if live.socket is not None else self.storage.evidence_ids(session)
+        text, rows, refs = triage_input(
+            items, memory, available if self.model.vision_enabled else set()
+        )
+        payload = {"activities": [{"activity_id": key} for key in rows], "evidence": refs}
         try:
-            triage = await self.model.ask(session, Triage, TRIAGE, payload)
+            triage = await self.model.ask(session, Triage, TRIAGE, payload, user_text=text)
         except ModelFailure as exc:
             LOG.warning("Monitor triage failed session=%s: %s", session, exc)
             return {**result, "state": "failed", "failure": str(exc)}
         result["summary"] = triage.summary
-        result["findings"] = [
-            finding.model_dump() for finding in triage.findings if set(finding.activity_ids) <= ids
-        ]
+        for finding in triage.findings:
+            if not all(key in rows for key in finding.activity_ids):
+                continue
+            ids = list(dict.fromkeys(item for key in finding.activity_ids for item in rows[key]))
+            result["findings"].append(
+                {
+                    **finding.model_dump(),
+                    "activity_ids": ids if len(ids) <= 16 else ids[:8] + ids[-8:],
+                }
+            )
         if self.model.vision_enabled:
             for request in {item.evidence_id: item for item in triage.evidence_requests}.values():
                 if request.evidence_id in refs:
@@ -168,32 +187,59 @@ class Sessions:
                     session,
                     Visual,
                     VISION,
-                    {
-                        "question": question,
-                        "activity": activity.model_dump(),
-                        "evidence": ref.model_dump(),
-                    },
+                    {},
+                    user_text=visual_input(activity, ref, question),
                     image=raw,
                     final=final,
                 )
             except ModelFailure as exc:
                 LOG.warning("Monitor visual review failed session=%s: %s", session, exc)
             else:
-                return {**detail, **answer.model_dump()}
+                result = {**detail, **answer.model_dump()}
+                if answer.context_matches is False:
+                    result["verdict"] = "inconclusive"
+                return result
         return {**detail, "verdict": "unavailable"}
 
     async def summarize(self, session, batches):
         confirmed = [b for b in batches if b["state"] == "analyzed"]
         ids = {item for b in confirmed for item in b["activity_ids"]}
-        compact = [
-            {
-                "summary": b["summary"],
-                "findings": [f for f in b["findings"] if f["risk"] in {"low", "medium", "high"}],
-                "visual": [v for v in b["visual"] if v["verdict"] != "unavailable"],
-                "activity_ids": b["activity_ids"],
-            }
-            for b in confirmed[-12:]
-        ]
+        compact = []
+        previous_apps = []
+        for batch in batches:
+            apps = batch.get("apps", [])
+            if batch["state"] != "analyzed":
+                previous_apps = []
+                continue
+            observations = [
+                line(v["observation"], 120)
+                for v in batch["visual"]
+                if v["verdict"] != "unavailable"
+                and v.get("context_matches") is not False
+                and v.get("observation")
+            ]
+            important = bool(
+                observations
+                or any(
+                    finding["risk"] in {"low", "medium", "high"} for finding in batch["findings"]
+                )
+            )
+            summary = line(batch["summary"], 260)
+            if (
+                apps
+                and apps == previous_apps
+                and not important
+                and not compact[-1][1]
+                and len(compact[-1][0]) + len(summary) <= 399
+            ):
+                text = compact[-1][0]
+                if summary not in text:
+                    compact[-1] = (line(f"{text} {summary}", 400), False)
+            else:
+                if observations:
+                    summary += " 画面复核：" + "；".join(observations[:2])
+                compact.append((summary, important))
+            previous_apps = apps
         flags = []
         seen = set()
         for batch in batches:
@@ -219,28 +265,40 @@ class Sessions:
                 "findings": flags,
                 "partial": partial,
             }
+        selected = list(range(len(compact)))
+        if len(selected) > 12:
+            important = [i for i, (_, flag) in enumerate(compact) if flag][:12]
+            normal = [i for i in selected if not compact[i][1]]
+            remaining = min(12 - len(important), len(normal))
+            sampled = [
+                normal[round(i * (len(normal) - 1) / max(1, remaining - 1))]
+                for i in range(remaining)
+            ]
+            selected = sorted(important + sampled)
+        findings = {f"r{i}": finding for i, finding in enumerate(flags[:24], 1)}
+        parts = [f"b{i}. {compact[key][0]}" for i, key in enumerate(selected, 1)]
+        if len(selected) < len(compact):
+            parts.append("以上包含常规活动的代表性批次结论。")
+        if partial:
+            parts.append("本段有未确认内容，仅概括列出的已确认活动。")
+        if findings:
+            parts.extend(["候选风险", *finding_lines(findings)])
         try:
-            result = await self.model.ask(session, Summary, SUMMARY, {"results": compact})
+            result = await self.model.ask(session, Summary, SUMMARY, {}, user_text="\n".join(parts))
         except ModelFailure as exc:
             LOG.warning("Monitor segment summary failed session=%s: %s", session, exc)
             return {
-                "overview": "；".join(b["summary"] for b in compact if b["summary"])[-1000:]
+                "overview": "；".join(compact[i][0] for i in selected)[-1000:]
                 or "当前会话没有可汇总活动。",
                 "risk": "uncertain",
                 "findings": flags,
                 "partial": True,
             }
         return {
-            **result.model_dump(),
+            "overview": result.overview,
+            "risk": result.risk,
             "findings": [
-                *flags,
-                *(
-                    f.model_dump()
-                    for f in result.findings
-                    if f.risk in {"low", "medium", "high"}
-                    and set(f.activity_ids) <= ids
-                    and (f.text, tuple(f.activity_ids), f.risk) not in seen
-                ),
+                findings[key] for key in dict.fromkeys(result.finding_ids) if key in findings
             ],
             "partial": partial,
         }
@@ -252,7 +310,13 @@ class Sessions:
         summary = await self.summarize(session, relevant)
         flagged = {i for finding in summary["findings"] for i in finding["activity_ids"]}
         reviewed = {v["evidence_id"]: v["verdict"] for b in relevant for v in b["visual"]}
-        available = self.storage.evidence_ids(session)
+        mismatched = {
+            v["evidence_id"]
+            for b in relevant
+            for v in b["visual"]
+            if v.get("context_matches") is False
+        }
+        available = self.storage.evidence_ids(session) - mismatched
         confirmed = {
             item for b in relevant if b["state"] == "analyzed" for item in b["activity_ids"]
         }
@@ -262,7 +326,8 @@ class Sessions:
                 for a in activities
                 if a.activity_id in confirmed
                 for ref in a.evidence
-                if ref.evidence_id in reviewed or ref.evidence_id in available
+                if ref.evidence_id not in mismatched
+                and (ref.evidence_id in reviewed or ref.evidence_id in available)
             ),
             key=lambda pair: (
                 pair[1].evidence_id not in available,
@@ -296,7 +361,13 @@ class Sessions:
         return {item: True for item in ids if item in available}
 
     async def edit_report(self, session, live, activities, batches, segments):
-        available = self.storage.evidence_ids(session)
+        mismatched = {
+            v["evidence_id"]
+            for b in batches
+            for v in b["visual"]
+            if v.get("context_matches") is False
+        }
+        available = self.storage.evidence_ids(session) - mismatched
         reviewed = {
             v["evidence_id"] for b in batches for v in b["visual"] if v["verdict"] != "unavailable"
         }
@@ -322,43 +393,47 @@ class Sessions:
         if not groups:
             return narrative
         selected = (
-            groups
+            list(range(len(groups)))
             if len(groups) <= 16
-            else [groups[round(i * (len(groups) - 1) / 15)] for i in range(16)]
+            else [round(i * (len(groups) - 1) / 15) for i in range(16)]
         )
-        by_id = {group["id"]: group for group in selected}
+        by_id = {str(index + 1): groups[index] for index in selected}
+        boundaries = {
+            (str(first + 1), str(second + 1))
+            for first, second in zip(selected, selected[1:])
+            if second == first + 1 and can_merge_rows(groups[first], groups[second])
+        }
         can_request = self.model.vision_enabled and live.socket is not None
+        aliases = {}
+        parts = ["分段概述"]
+        parts.extend(line(s["overview"], 260) for s in segments[-12:] if s["overview"])
+        parts.extend(["", "候选活动"])
+        for row, group in by_id.items():
+            details = [line(text, 90) for text in group["contexts"][:2]]
+            if group["actions"]:
+                details.append("、".join(group["actions"][:4]))
+            else:
+                details.append("、".join(group["activities"]))
+            if group["summaries"]:
+                details.append(line(group["summaries"][0], 125))
+            if can_request:
+                for ref in group["candidates"]:
+                    if ref["evidence_id"] in mismatched:
+                        continue
+                    alias = f"e{len(aliases) + 1}"
+                    aliases[alias] = (row, ref["evidence_id"])
+                    details.append(f"图 {alias}（{PHASE[ref['phase']]}）")
+            parts.append(f"{row}. {group['application']} | " + " | ".join(details))
+        parts.append("可合并边界 " + ("、".join(f"{a}+{b}" for a, b in sorted(boundaries)) or "无"))
+        if findings:
+            parts.extend(["", "候选风险", *finding_lines(findings)])
         try:
             edit = await self.model.ask(
                 session,
                 ReportEdit,
                 EDIT_REPORT,
-                {
-                    "groups": [
-                        {
-                            key: group[key]
-                            for key in (
-                                "id",
-                                "application",
-                                "activities",
-                                "summaries",
-                                "contexts",
-                                "actions",
-                            )
-                        }
-                        | (
-                            {"candidates": group["candidates"]}
-                            if can_request and group["candidates"]
-                            else {}
-                        )
-                        for group in selected
-                    ],
-                    "segment_summaries": [s["overview"] for s in segments[-12:] if s["overview"]],
-                    "candidate_findings": [
-                        {"id": key, "risk": value["risk"], "text": value["text"]}
-                        for key, value in findings.items()
-                    ],
-                },
+                {"groups": [{"id": key} for key in by_id]},
+                user_text="\n".join(parts),
                 final=True,
             )
         except ModelFailure as exc:
@@ -366,29 +441,55 @@ class Sessions:
             return {**narrative, "partial": True}
         owners = {ref.evidence_id: (a, ref) for a in activities for ref in a.evidence}
         visual = []
-        for item in edit.entries:
-            group = by_id.pop(item.group_id, None)
-            if group is not None:
-                group.update(title=item.title, description=item.description)
+        valid = (
+            [row for item in edit.entries for row in item.rows] == list(by_id)
+            and all(
+                (left, right) in boundaries
+                for item in edit.entries
+                for left, right in zip(item.rows, item.rows[1:])
+            )
+            and all(
+                sum(bool(by_id[row]["attachment"]) for row in item.rows) <= 1
+                for item in edit.entries
+            )
+        )
+        removed = set()
+        if valid:
+            for item in edit.entries:
+                group = by_id[item.rows[0]]
+                sources = [by_id[row] for row in item.rows]
+                group.update(
+                    title=item.title,
+                    description=item.description,
+                    end_ms=max(source["end_ms"] for source in sources),
+                    attachment=next(
+                        (source["attachment"] for source in sources if source["attachment"]), None
+                    ),
+                )
+                removed.update(by_id[row]["id"] for row in item.rows[1:])
                 request = item.evidence_request
+                candidate = aliases.get(request.evidence_id) if request else None
                 if (
-                    can_request
-                    and not group["attachment"]
-                    and request
+                    not group["attachment"]
+                    and candidate
+                    and candidate[0] in item.rows
                     and len(visual) < 2
-                    and any(
-                        ref["evidence_id"] == request.evidence_id for ref in group["candidates"]
-                    )
                 ):
-                    activity, ref = owners[request.evidence_id]
+                    activity, ref = owners[candidate[1]]
                     result = await self.review(
                         session, live, activity, ref, request.question, final=True
                     )
                     visual.append(result)
-                    if result["verdict"] != "unavailable":
+                    if (
+                        result["verdict"] != "unavailable"
+                        and result.get("context_matches") is not False
+                    ):
                         group["attachment"] = ref.model_dump()
+        else:
+            LOG.warning("Monitor report editor returned an invalid row plan session=%s", session)
         return {
             **narrative,
+            "groups": [group for group in groups if group["id"] not in removed],
             "overview": "\n".join(edit.overview),
             "recommendation": edit.recommendation,
             "reader_findings": [

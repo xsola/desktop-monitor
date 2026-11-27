@@ -59,12 +59,15 @@ def test_openai_compatible_image_request_and_usage(tmp_path):
             max_retries=0,
         )
         try:
-            result = await model.ask("s1", Visual, VISION, {"question": "Q"}, image=b"\x89PNG-test")
+            result = await model.ask(
+                "s1", Visual, VISION, {}, user_text="Question Q", image=b"\x89PNG-test"
+            )
             assert result.verdict == "inconclusive"
             payload = requests[0]
             assert payload["model"] == "deepseek-flash"
             assert payload["thinking"]["type"] == "disabled"
             assert payload["response_format"] == {"type": "json_object"}
+            assert payload["messages"][1]["content"][0] == {"type": "text", "text": "Question Q"}
             assert payload["messages"][1]["content"][1]["image_url"]["url"].startswith(
                 "data:image/png;base64,"
             )
@@ -93,3 +96,21 @@ def test_oversized_reference_list_keeps_grounded_analysis():
     assert result.summary == "Recorded actions"
     assert len(result.findings) == 1
     assert result.findings[0].activity_ids == ids[:8] + ids[-8:]
+
+
+def test_triage_ignores_an_extra_image_label_and_keeps_valid_batch():
+    content = json.dumps(
+        {
+            "summary": "Viewed documents",
+            "findings": [],
+            "evidence_requests": [
+                {"evidence_id": "e1", "question": "What is visible?", "title": "Image"}
+            ],
+        }
+    )
+    result = _validate_response(Triage, content, {})
+    assert result.summary == "Viewed documents"
+    assert result.evidence_requests[0].model_dump() == {
+        "evidence_id": "e1",
+        "question": "What is visible?",
+    }

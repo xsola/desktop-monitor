@@ -18,6 +18,7 @@ RISK_LABELS = {
     "high": "高危",
     "uncertain": "待确认",
 }
+BROWSERS = {"Chrome", "Edge", "Firefox", "Brave", "Opera", "Vivaldi"}
 
 
 def report_groups(activities, batches, available, reviewed):
@@ -39,50 +40,37 @@ def report_groups(activities, batches, available, reviewed):
         for ref in finding["activity_ids"]
     }
     source_groups = []
+    last_app = None
+    continuity = 0
     for activity in activities:
-        if activity.activity_id not in confirmed or activity.kind not in ACTIVITY_LABELS:
-            continue
         if (
             activity.app in SYSTEM_SURFACES
             and not activity.urgent
             and activity.activity_id not in protected_ids
         ):
             continue
-        previous = source_groups[-1][-1] if source_groups else None
+        if activity.kind == "idle":
+            last_app = None
+            continuity += 1
+            continue
+        if activity.app != last_app:
+            continuity += 1
+            last_app = activity.app
+        if activity.activity_id not in confirmed or activity.kind not in ACTIVITY_LABELS:
+            continue
+        previous = source_groups[-1][1][-1] if source_groups else None
+        if previous and activity.start_ms - previous.end_ms >= 120_000:
+            continuity += 1
         if (
             previous is None
-            or activity.app != previous.app
-            or (activity.app == "未识别应用" and activity.context != previous.context)
-            or activity.start_ms - previous.end_ms >= 120_000
+            or continuity != source_groups[-1][0]
+            or (activity.context and previous.context and activity.context != previous.context)
         ):
-            source_groups.append([])
-        source_groups[-1].append(activity)
-    episodes = []
-    latest_by_app = {}
-    for items in source_groups:
-        app = items[0].app
-        contexts = {item.context for item in items if item.context}
-        protected = any(item.urgent or item.activity_id in protected_ids for item in items)
-        previous = latest_by_app.get(app)
-        if (
-            previous
-            and not protected
-            and not previous["protected"]
-            and items[0].start_ms - previous["runs"][-1][-1].end_ms
-            <= (120_000 if contexts else 60_000)
-            and (contexts & previous["contexts"] or not (contexts or previous["contexts"]))
-        ):
-            previous["runs"].append(items)
-            previous["contexts"].update(contexts)
-        else:
-            episode = {"runs": [items], "contexts": contexts, "protected": protected}
-            episodes.append(episode)
-            latest_by_app[app] = episode
+            source_groups.append((continuity, []))
+        source_groups[-1][1].append(activity)
 
     groups = []
-    for episode in episodes:
-        runs = episode["runs"]
-        items = [item for run in runs for item in run]
+    for interval, items in source_groups:
         application = items[0].app
         kinds = Counter()
         for item in items:
@@ -120,13 +108,13 @@ def report_groups(activities, batches, available, reviewed):
                 "application": application,
                 "start_ms": start,
                 "end_ms": end,
-                "ranges": [
-                    [min(item.start_ms for item in run), max(item.end_ms for item in run)]
-                    for run in runs
-                ],
+                "continuity": interval,
                 "activities": dict(kinds),
                 "summaries": summaries[:3],
                 "contexts": contexts[:4],
+                "protected": any(
+                    item.urgent or item.activity_id in protected_ids for item in items
+                ),
                 "actions": actions[:8],
                 "title": f"{application} 中的活动",
                 "description": "观察到" + "、".join(kinds) + "。",
@@ -135,6 +123,21 @@ def report_groups(activities, batches, available, reviewed):
             }
         )
     return groups
+
+
+def can_merge_rows(left, right):
+    return bool(
+        left["application"] == right["application"]
+        and left["continuity"] == right["continuity"]
+        and not (left["protected"] or right["protected"])
+        and 0 <= right["start_ms"] - left["end_ms"] <= 120_000
+        and (
+            set(left["contexts"]).intersection(right["contexts"])
+            or not (left["contexts"] or right["contexts"])
+            or left["application"] not in BROWSERS
+        )
+        and not (left["attachment"] and right["attachment"])
+    )
 
 
 def _cell(value) -> str:
@@ -187,19 +190,21 @@ def build_report(session, record, activities, batches, segments, narrative, usag
     for segment in segments:
         attachments.update(segment["attachments"])
     entries = [
-        {
-            key: group[key]
-            for key in (
-                "id",
-                "application",
-                "start_ms",
-                "end_ms",
-                "ranges",
-                "title",
-                "description",
-                "attachment",
-            )
-        }
+        (
+            {
+                key: group[key]
+                for key in (
+                    "id",
+                    "application",
+                    "start_ms",
+                    "end_ms",
+                    "title",
+                    "description",
+                    "attachment",
+                )
+            }
+            | {"ranges": [[group["start_ms"], group["end_ms"]]]}
+        )
         for group in narrative.get("groups", [])
     ]
     attachments.update(
@@ -298,7 +303,7 @@ def render(report: dict) -> str:
     ]
     for entry in report["entries"]:
         ref = entry["attachment"]
-        ranges = "<br>".join(f"{time_at(begin)}–{time_at(end)}" for begin, end in entry["ranges"])
+        interval = f"{time_at(entry['start_ms'])}–{time_at(entry['end_ms'])}"
         attachment = (
             f'<img src="evidence/{ref["evidence_id"]}" width="320" alt="活动截图">'
             f"<br>{time_at(ref['captured_ms'])}"
@@ -306,7 +311,7 @@ def render(report: dict) -> str:
             else ""
         )
         lines.append(
-            f"| {ranges} "
+            f"| {interval} "
             f"| {_cell(entry['application'])} | {_cell(entry['title'])} "
             f"| {_cell(entry['description'])} | {attachment} |"
         )
