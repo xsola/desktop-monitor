@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 Id = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,80}$")]
 ShortText = Annotated[str, StringConstraints(max_length=200)]
+MAX_PACKET_ACTIVITIES = 64
 
 
 class WireModel(BaseModel):
@@ -52,7 +53,7 @@ class Start(WireModel):
 class Digest(WireModel):
     type: Literal["activity.digest"]
     seq: int = Field(ge=1)
-    activities: list[Activity] = Field(min_length=1, max_length=32)
+    activities: list[Activity] = Field(min_length=1, max_length=MAX_PACKET_ACTIVITIES)
 
 
 class Finished(WireModel):

@@ -5,7 +5,15 @@ import httpx
 import pytest
 from openai import AsyncOpenAI
 
-from desktop_monitor.server.llm import VISION, Model, ModelFailure, ModelSettings, Visual
+from desktop_monitor.server.llm import (
+    VISION,
+    Model,
+    ModelFailure,
+    ModelSettings,
+    Triage,
+    Visual,
+    _validate_response,
+)
 from desktop_monitor.server.storage import Storage
 
 
@@ -69,3 +77,19 @@ def test_openai_compatible_image_request_and_usage(tmp_path):
             store.db.close()
 
     asyncio.run(exercise())
+
+
+def test_oversized_reference_list_keeps_grounded_analysis():
+    ids = [f"a{i}" for i in range(24)]
+    finding = {"activity_ids": ids, "text": "Test evidence", "risk": "low"}
+    content = json.dumps(
+        {
+            "summary": "Recorded actions",
+            "findings": [finding, {**finding, "activity_ids": [*ids, "invented"]}],
+            "evidence_requests": [],
+        }
+    )
+    result = _validate_response(Triage, content, {"activities": [{"activity_id": i} for i in ids]})
+    assert result.summary == "Recorded actions"
+    assert len(result.findings) == 1
+    assert result.findings[0].activity_ids == ids[:8] + ids[-8:]

@@ -7,26 +7,28 @@ from dataclasses import dataclass, field
 from fastapi import WebSocket, WebSocketDisconnect
 
 from desktop_monitor.server.llm import (
+    EDIT_REPORT,
     SUMMARY,
     TRIAGE,
     VISION,
     ModelFailure,
+    ReportEdit,
     Summary,
     Triage,
     Visual,
 )
-from desktop_monitor.server.report import build_report, render
+from desktop_monitor.server.report import build_report, render, report_groups
 
 LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class Policy:
-    batch_count: int = 16
+    batch_count: int = 8
     batch_chars: int = 6000
-    max_wait: float = 30
-    min_interval: float = 30
-    segment_ms: int = 300_000
+    max_wait: float = 120
+    min_interval: float = 60
+    segment_ms: int = 600_000
     reconnect_seconds: float = 20
     evidence_timeout: float = 5
     segment_images: int = 8
@@ -34,11 +36,11 @@ class Policy:
     @classmethod
     def from_env(cls):
         policy = cls(
-            batch_count=int(os.getenv("MONITOR_BATCH_COUNT", "16")),
+            batch_count=int(os.getenv("MONITOR_BATCH_COUNT", "8")),
             batch_chars=int(os.getenv("MONITOR_BATCH_CHARS", "6000")),
-            max_wait=float(os.getenv("MONITOR_BATCH_WAIT_SECONDS", "30")),
-            min_interval=float(os.getenv("MONITOR_MIN_INTERVAL_SECONDS", "30")),
-            segment_ms=int(os.getenv("MONITOR_SEGMENT_SECONDS", "300")) * 1000,
+            max_wait=float(os.getenv("MONITOR_BATCH_WAIT_SECONDS", "120")),
+            min_interval=float(os.getenv("MONITOR_MIN_INTERVAL_SECONDS", "60")),
+            segment_ms=int(os.getenv("MONITOR_SEGMENT_SECONDS", "600")) * 1000,
         )
         if not (
             1 <= policy.batch_count <= 64
@@ -141,8 +143,9 @@ class Sessions:
         payload = {"activities": [a.model_dump() for a in items], "working_memory": memory}
         try:
             triage = await self.model.ask(session, Triage, TRIAGE, payload)
-        except ModelFailure:
-            return {**result, "state": "failed", "summary": "该批活动尚未完成模型分析。"}
+        except ModelFailure as exc:
+            LOG.warning("Monitor triage failed session=%s: %s", session, exc)
+            return {**result, "state": "failed", "failure": str(exc)}
         result["summary"] = triage.summary
         result["findings"] = [
             finding.model_dump() for finding in triage.findings if set(finding.activity_ids) <= ids
@@ -169,28 +172,35 @@ class Sessions:
                         },
                         image=raw,
                     )
-                except ModelFailure:
+                except ModelFailure as exc:
+                    LOG.warning("Monitor visual review failed session=%s: %s", session, exc)
                     result["visual"].append({**detail, "verdict": "unavailable"})
                 else:
                     result["visual"].append({**detail, **answer.model_dump()})
         return result
 
-    async def summarize(self, session, batches, ids, *, final=False):
+    async def summarize(self, session, batches):
+        confirmed = [b for b in batches if b["state"] == "analyzed"]
+        ids = {item for b in confirmed for item in b["activity_ids"]}
         compact = [
             {
-                "summary": b.get("summary", b.get("overview", "")),
-                "findings": b["findings"],
-                "visual": b.get("visual", [])[-8:],
-                "activity_ids": b.get("activity_ids", [])[-64:],
+                "summary": b["summary"],
+                "findings": [f for f in b["findings"] if f["risk"] in {"low", "medium", "high"}],
+                "visual": [v for v in b["visual"] if v["verdict"] != "unavailable"],
+                "activity_ids": b["activity_ids"],
             }
-            for b in batches[-24:]
+            for b in confirmed[-12:]
         ]
         flags = []
         seen = set()
         for batch in batches:
             for finding in batch["findings"]:
                 key = (finding["text"], tuple(finding["activity_ids"]), finding["risk"])
-                if key not in seen and set(finding["activity_ids"]) <= ids:
+                if (
+                    finding["risk"] in {"low", "medium", "high"}
+                    and key not in seen
+                    and set(finding["activity_ids"]) <= ids
+                ):
                     seen.add(key)
                     flags.append(finding)
         partial = any(
@@ -199,18 +209,17 @@ class Sessions:
             or any(v["verdict"] == "unavailable" for v in batch.get("visual", []))
             for batch in batches
         )
+        if not compact:
+            return {
+                "overview": "",
+                "risk": "uncertain" if partial else "normal",
+                "findings": flags,
+                "partial": partial,
+            }
         try:
-            result = await self.model.ask(
-                session,
-                Summary,
-                SUMMARY,
-                {
-                    "results": compact,
-                    "coverage_incomplete": partial,
-                },
-                final=final,
-            )
-        except ModelFailure:
+            result = await self.model.ask(session, Summary, SUMMARY, {"results": compact})
+        except ModelFailure as exc:
+            LOG.warning("Monitor segment summary failed session=%s: %s", session, exc)
             return {
                 "overview": "；".join(b["summary"] for b in compact if b["summary"])[-1000:]
                 or "当前会话没有可汇总活动。",
@@ -225,31 +234,25 @@ class Sessions:
                 *(
                     f.model_dump()
                     for f in result.findings
-                    if set(f.activity_ids) <= ids
+                    if f.risk in {"low", "medium", "high"}
+                    and set(f.activity_ids) <= ids
                     and (f.text, tuple(f.activity_ids), f.risk) not in seen
                 ),
             ],
             "partial": partial,
         }
 
-    async def segment(self, session, live, previous, cutoff, batches):
+    async def segment(self, session, previous, cutoff, batches):
         rows = [r for r in self.storage.activities(session, previous) if r.row <= cutoff]
         activities = [r.activity for r in rows]
-        ids = {a.activity_id for a in activities}
         relevant = [b for index, b in batches if previous < index <= cutoff]
-        summary = await self.summarize(session, relevant, ids)
+        summary = await self.summarize(session, relevant)
         flagged = {i for finding in summary["findings"] for i in finding["activity_ids"]}
-        reviewed = {
-            v["evidence_id"]
-            for batch in relevant
-            for v in batch["visual"]
-            if v["verdict"] != "unavailable"
-        }
-        refs = [ref for a in activities for ref in a.evidence]
+        reviewed = {v["evidence_id"]: v["verdict"] for b in relevant for v in b["visual"]}
         ranked = sorted(
-            ((a, ref) for a in activities for ref in a.evidence),
+            ((a, ref) for a in activities for ref in a.evidence if ref.evidence_id in reviewed),
             key=lambda pair: (
-                pair[1].evidence_id not in reviewed,
+                reviewed[pair[1].evidence_id] == "unavailable",
                 pair[0].activity_id not in flagged,
                 not pair[0].urgent,
                 pair[1].phase != "after",
@@ -258,7 +261,7 @@ class Sessions:
         chosen = list(dict.fromkeys(ref.evidence_id for _, ref in ranked))[
             : self.policy.segment_images
         ]
-        attachments = {}
+        attachments = self.available_attachments(session, chosen)
         self.storage.result(
             "segments",
             session,
@@ -268,43 +271,49 @@ class Sessions:
                 "activity_ids": [a.activity_id for a in activities],
                 "attachments": attachments,
                 "selected": chosen,
-                "resolved": False,
-            },
-        )
-        await self.materialize(
-            session,
-            live,
-            cutoff,
-            {
-                **summary,
-                "activity_ids": [a.activity_id for a in activities],
-                "selected": chosen,
-                "attachments": attachments,
-            },
-            [ref.evidence_id for ref in refs],
-        )
-
-    async def materialize(self, session, live, cutoff, segment, released):
-        chosen = segment["selected"]
-        images = await asyncio.gather(*(self.evidence(session, live, item) for item in chosen))
-        attachments = {
-            item: True for item, raw in zip(chosen, images, strict=True) if raw is not None
-        }
-        self.storage.update_segment(
-            session,
-            cutoff,
-            {
-                **segment,
-                "attachments": attachments,
                 "resolved": True,
                 "missing_evidence": len(chosen) - len(attachments),
             },
         )
-        if released:
-            for index in range(0, len(released), 128):
-                await self.send(
-                    live, {"type": "evidence.release", "ids": released[index : index + 128]}
-                )
+
+    def available_attachments(self, session, ids):
+        return {item: True for item in ids if self.storage.get_evidence(session, item) is not None}
+
+    async def edit_report(self, session, activities, batches, segments):
+        groups = report_groups(activities, batches, segments)
+        narrative = {"overview": "", "risk": "normal", "findings": [], "groups": groups}
+        if not groups:
+            return narrative
+        by_id = {group["id"]: group for group in groups}
+        try:
+            edit = await self.model.ask(
+                session,
+                ReportEdit,
+                EDIT_REPORT,
+                {
+                    "groups": [
+                        {
+                            key: group[key]
+                            for key in ("id", "application", "activities", "summaries")
+                        }
+                        for group in groups
+                    ],
+                    "segment_summaries": [s["overview"] for s in segments[-12:] if s["overview"]],
+                },
+                final=True,
+            )
+        except ModelFailure as exc:
+            LOG.warning("Monitor final report editor failed session=%s: %s", session, exc)
+            return {**narrative, "partial": True}
+        for item in edit.entries:
+            group = by_id.pop(item.group_id, None)
+            if group is not None:
+                group.update(title=item.title, description=item.description)
+        return {
+            **narrative,
+            "overview": "\n".join(edit.overview),
+            "recommendation": edit.recommendation,
+        }
 
     async def run(self, session, live):
         last_start = float("-inf")
@@ -323,77 +332,73 @@ class Sessions:
             cutoff = batches[-1][0] if batches else 0
             segments = self.storage.segments(session)
             for index, segment in segments:
-                if not segment["resolved"]:
-                    await self.materialize(session, live, index, segment, [])
+                if not segment.get("resolved"):
+                    attachments = self.available_attachments(session, segment["selected"])
+                    self.storage.update_segment(
+                        session,
+                        index,
+                        {
+                            **segment,
+                            "attachments": attachments,
+                            "resolved": True,
+                            "missing_evidence": len(segment["selected"]) - len(attachments),
+                        },
+                    )
             segment_cutoff = segments[-1][0] if segments else 0
             pending = self.storage.activities(session, cutoff, 64)
             if pending:
                 items = [row.activity for row in pending]
                 age = time.time() - pending[0].received_at
                 chars = sum(len(a.model_dump_json()) for a in items)
-                boundary = next(
-                    (
-                        i
-                        for i, a in enumerate(items[1:], 1)
-                        if a.app != items[0].app or a.kind == "window_change"
-                    ),
-                    None,
+                contexts = {a.app for a in items if a.kind != "idle"}
+                ready = (
+                    sum(a.kind not in {"idle", "window_change"} for a in items)
+                    >= policy.batch_count
+                    or chars >= policy.batch_chars
+                    or len(contexts) > 1
+                    or age >= policy.max_wait
                 )
-                if boundary is not None:
-                    items, pending = items[:boundary], pending[:boundary]
-                    ready = True
+                before = self.storage.activities(session, segment_cutoff, 1)
+                if before:
+                    deadline = before[0].activity.start_ms + policy.segment_ms
+                    boundary = next((i for i, a in enumerate(items, 1) if a.end_ms >= deadline), 0)
+                    if boundary:
+                        items, pending = items[:boundary], pending[:boundary]
                 else:
-                    ready = (
-                        len(items) >= policy.batch_count
-                        or chars >= policy.batch_chars
-                        or age >= policy.max_wait
-                    )
+                    boundary = 0
                 urgent = any(a.urgent for a in items)
                 passive = all(a.kind == "idle" and not a.evidence for a in items)
                 now = time.monotonic()
                 if (
                     finishing
+                    or boundary
                     or urgent
                     or passive
                     or (ready and now - last_start >= policy.min_interval)
                 ):
                     if not passive:
                         last_start = now
-                    memory = [item["summary"] for _, item in batches[-8:]]
+                    memory = [
+                        item["summary"] for _, item in batches if item["state"] == "analyzed"
+                    ][-8:]
                     batch = await self.analyze(session, live, items, memory)
                     end = pending[-1].row
                     self.storage.result("batches", session, end, batch)
-                    before = self.storage.activities(session, segment_cutoff, 1)
-                    if (
-                        before
-                        and items[-1].end_ms - before[0].activity.start_ms >= policy.segment_ms
-                    ):
-                        await self.segment(
-                            session, live, segment_cutoff, end, [*batches, (end, batch)]
-                        )
+                    if boundary:
+                        await self.segment(session, segment_cutoff, end, [*batches, (end, batch)])
                     continue
             if finishing and not pending:
                 if cutoff > segment_cutoff:
-                    await self.segment(session, live, segment_cutoff, cutoff, batches)
+                    await self.segment(session, segment_cutoff, cutoff, batches)
                 finalized = [item for _, item in self.storage.segments(session)]
                 activities = [r.activity for r in self.storage.activities(session)]
-                narrative = (
-                    await self.summarize(
-                        session, finalized, {a.activity_id for a in activities}, final=True
-                    )
-                    if finalized
-                    else {
-                        "overview": "本次会话没有可汇总活动。",
-                        "risk": "uncertain",
-                        "findings": [],
-                        "partial": False,
-                    }
-                )
+                results = [b for _, b in batches]
+                narrative = await self.edit_report(session, activities, results, finalized)
                 report = build_report(
                     session,
                     record,
                     activities,
-                    [b for _, b in batches],
+                    results,
                     finalized,
                     narrative,
                     self.storage.usage(session),

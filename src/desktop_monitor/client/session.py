@@ -7,23 +7,39 @@ from PIL import Image
 from desktop_monitor.client.mcp_capture import MCP, CaptureError
 from desktop_monitor.client.preprocess import EvidenceCache, Preprocess
 from desktop_monitor.client.transport import Transport
-from desktop_monitor.protocol import Activity
+from desktop_monitor.protocol import MAX_PACKET_ACTIVITIES, Activity
+
+PACKET_INTERVAL_MS = 15_000
 
 
 class PacketBuffer:
-    def __init__(self, transport):
+    def __init__(self, transport, ticks):
         self.items = []
         self.transport = transport
+        self.ticks = ticks
+        self.pending_since = None
 
     def append(self, items):
-        self.items.extend(items)
-        while len(self.items) >= 32:
-            self.transport.enqueue(self.items[:32])
-            del self.items[:32]
+        for item in items:
+            if not self.items:
+                self.pending_since = self.ticks()
+            self.items.append(item)
+            if (
+                len(self.items) >= MAX_PACKET_ACTIVITIES
+                or item.urgent
+                or item.kind == "idle"
+                or (item.kind == "shortcut" and item.detail == "Ctrl+S")
+            ):
+                self.flush()
+
+    def due(self, now, action_start):
+        starts = [tick for tick in (self.pending_since, action_start) if tick is not None]
+        return bool(starts) and now - min(starts) >= PACKET_INTERVAL_MS
 
     def flush(self):
         self.transport.enqueue(self.items)
         self.items.clear()
+        self.pending_since = None
 
 
 async def demo(server, *, image_config=None):
@@ -31,8 +47,8 @@ async def demo(server, *, image_config=None):
     png = io.BytesIO()
     with Image.new("RGB", (96, 64), "#223b5e") as image:
         image.save(png, "PNG")
-    ref = cache.put(({"frame_id": "demo", "ended_ms": 950}, png.getvalue()), "after", 0)
-    async with Transport.open(server, cache) as transport:
+    async with cache, Transport.open(server, cache) as transport:
+        ref = cache.put(({"frame_id": "demo", "ended_ms": 950}, png.getvalue()), "after", 0)
         transport.enqueue(
             [
                 Activity(
@@ -44,7 +60,7 @@ async def demo(server, *, image_config=None):
                     source_step_range=[1, 9],
                     count=9,
                     detail="向下滚动",
-                    evidence=[ref],
+                    evidence=[ref] if ref else [],
                 ),
                 Activity(
                     activity_id="a10",
@@ -71,7 +87,7 @@ async def record(
 
     physical_coordinates()
     cache = EvidenceCache(image_config)
-    async with Transport.open(server, cache) as transport:
+    async with cache, Transport.open(server, cache) as transport:
         async with MCP.connect(
             executable,
             mcp_script,
@@ -80,12 +96,11 @@ async def record(
         ) as capture:
             start = ticks()
             processor = Preprocess(title, start, capture, cache)
-            packets = PacketBuffer(transport)
+            packets = PacketBuffer(transport, ticks)
             last_input = start
             idle_since = None
             next_idle = start + 60_000
             deadline = None if duration is None else start + duration * 1000
-            next_packet = start + 5000
             bounds = None
             retry_at = 0
             active_window = None
@@ -97,11 +112,11 @@ async def record(
                     idle_since = None
                 processor.boundary()
                 packets.append(await processor.flush(now))
+                packets.flush()
                 if app:
                     processor.app = app[:200]
                 packets.append(await processor.add("window_change", detail, None, now, now))
                 packets.append(await processor.flush(now))
-                packets.flush()
 
             async with EventSource(window, asyncio.get_running_loop()) as events:
                 try:
@@ -167,11 +182,13 @@ async def record(
                             gap = 500 if item.kind == "click" else 1000
                             if processor.click is None and now - start - item.end_ms >= gap:
                                 packets.append(await processor.flush())
-                        if now >= next_packet:
+                        action_start = (
+                            start + processor.current.start_ms if processor.current else None
+                        )
+                        if packets.due(now, action_start):
                             if processor.click is None:
                                 packets.append(await processor.flush())
                             packets.flush()
-                            next_packet = now + 5000
                 except (KeyboardInterrupt, asyncio.CancelledError) as exc:
                     if isinstance(exc, asyncio.CancelledError):
                         # Clear the handled stop request before the MCP task group exits.

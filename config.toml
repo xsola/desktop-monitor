@@ -3,3 +3,4 @@ max_width = 1600
 max_height = 900
 jpeg_quality = 85
 max_kib = 1024
+cache_max_mib = 512

@@ -11,6 +11,7 @@ class EvidenceImageConfig(BaseModel):
     max_height: int = Field(default=900, ge=1, le=8192)
     jpeg_quality: int = Field(default=85, ge=1, le=100)
     max_kib: int = Field(default=1024, ge=1, le=64 * 1024)
+    cache_max_mib: int = Field(default=512, ge=1)
 
     @property
     def max_bytes(self) -> int:

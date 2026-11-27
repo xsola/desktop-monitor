@@ -2,6 +2,8 @@ import hashlib
 import io
 from collections import OrderedDict, deque
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from PIL import Image
@@ -25,29 +27,47 @@ class Input:
 class EvidenceCache:
     def __init__(self, image_config: EvidenceImageConfig | None = None):
         self.image_config = image_config or EvidenceImageConfig()
-        self.blobs: dict[str, tuple[bytes, int]] = {}
-        self.refs: OrderedDict[str, tuple[str, bool]] = OrderedDict()
+        self.directory: TemporaryDirectory | None = None
+        self.blobs: dict[str, tuple[int, int]] = {}
+        self.refs: dict[str, str] = {}
         self.frames: OrderedDict[str, str] = OrderedDict()
         self.size = 0
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        if self.directory:
+            self.directory.cleanup()
+            self.directory = None
+        self.blobs.clear()
+        self.refs.clear()
+        self.frames.clear()
+        self.size = 0
+
     def get(self, item):
-        ref = self.refs.get(item)
-        return self.blobs[ref[0]][0] if ref else None
+        digest = self.refs.get(item)
+        if digest and self.directory:
+            try:
+                return (Path(self.directory.name) / (digest + ".jpg")).read_bytes()
+            except OSError:
+                return None
+        return None
 
     def release(self, ids):
         for item in ids:
-            ref = self.refs.pop(item, None)
-            if not ref:
+            digest = self.refs.pop(item, None)
+            if not digest:
                 continue
-            digest = ref[0]
-            data, count = self.blobs[digest]
+            size, count = self.blobs[digest]
             if count == 1:
-                self.size -= len(data)
+                (Path(self.directory.name) / (digest + ".jpg")).unlink(missing_ok=True)
+                self.size -= size
                 del self.blobs[digest]
             else:
-                self.blobs[digest] = (data, count - 1)
+                self.blobs[digest] = (size, count - 1)
 
-    def put(self, frame, phase, start_tick, *, priority=False):
+    def put(self, frame, phase, start_tick):
         if not frame:
             return None
         header, raw = frame
@@ -59,24 +79,30 @@ class EvidenceCache:
             if encoded is None:
                 return None
             digest = hashlib.sha256(encoded).hexdigest()
-        else:
-            encoded = self.blobs[digest][0]
         item = uuid4().hex
         previous = self.blobs.get(digest)
-        self.blobs[digest] = (encoded, 1 if previous is None else previous[1] + 1)
         if previous is None:
+            if self.size + len(encoded) > self.image_config.cache_max_mib * 1024**2:
+                return None
+            try:
+                if self.directory is None:
+                    self.directory = TemporaryDirectory(prefix="desktop-monitor-evidence-")
+                file = Path(self.directory.name) / (digest + ".jpg")
+                try:
+                    file.write_bytes(encoded)
+                except OSError:
+                    file.unlink(missing_ok=True)
+                    raise
+            except OSError:
+                return None
+            self.blobs[digest] = (len(encoded), 1)
             self.size += len(encoded)
-        self.refs[item] = (digest, priority)
+        else:
+            self.blobs[digest] = (previous[0], previous[1] + 1)
+        self.refs[item] = digest
         self.frames[header["frame_id"]] = digest
         if len(self.frames) > 256:
             self.frames.popitem(last=False)
-        while len(self.refs) > 128 or self.size > 64 * 1024**2:
-            oldest_ordinary = next(
-                (key for key, (_, key_priority) in self.refs.items() if not key_priority), None
-            )
-            self.release([oldest_ordinary or next(iter(self.refs))])
-        if item not in self.refs:
-            return None
         return Evidence(evidence_id=item, phase=phase, captured_ms=header["ended_ms"] - start_tick)
 
     def _encode(self, raw):
@@ -135,7 +161,7 @@ class Preprocess:
         )
         if need_after and self.image_allowed(end, current.urgent):
             raw = await self.capture.frame("after", end, cutoff)
-            ref = self.cache.put(raw, "after", self.start, priority=current.urgent)
+            ref = self.cache.put(raw, "after", self.start)
             if ref:
                 current.evidence.append(ref)
         return [current]
@@ -186,7 +212,7 @@ class Preprocess:
         self.target = target
         if kind == "shortcut" and detail == "Ctrl+S" and self.image_allowed(begin, True):
             image = await self.capture.frame("before", begin)
-            ref = self.cache.put(image, "before", self.start, priority=True)
+            ref = self.cache.put(image, "before", self.start)
         self.current = Activity(
             activity_id=f"a{self.number}",
             kind=kind,

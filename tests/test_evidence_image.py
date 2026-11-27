@@ -1,3 +1,4 @@
+import asyncio
 from io import BytesIO
 from pathlib import Path
 
@@ -39,3 +40,20 @@ def test_profile_can_change_dimensions_and_byte_cap(tmp_path):
     with Image.open(BytesIO(encoded)) as image:
         assert image.size == (96, 64)
     assert config.jpeg_quality == 92
+
+
+def test_evidence_spools_one_file_per_digest_and_cleans_after_session():
+    async def exercise():
+        raw = make_png((96, 64))
+        async with EvidenceCache() as cache:
+            first = cache.put(({"frame_id": "f1", "ended_ms": 110}, raw), "before", 100)
+            second = cache.put(({"frame_id": "f2", "ended_ms": 120}, raw), "before", 100)
+            folder = Path(cache.directory.name)
+            images = list(folder.glob("*.jpg"))
+            assert len(images) == 1
+            assert first.evidence_id != second.evidence_id
+            cache.release([first.evidence_id])
+            assert cache.get(second.evidence_id) == images[0].read_bytes()
+        assert not folder.exists()
+
+    asyncio.run(exercise())

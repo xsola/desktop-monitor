@@ -56,7 +56,8 @@ class Transport:
                     raise transport.error
                 yield transport
             finally:
-                task.cancel()
+                if not transport.ready.is_set() or transport.error:
+                    task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
     def enqueue(self, items):
@@ -153,8 +154,6 @@ class Transport:
                             uploads.add(
                                 asyncio.create_task(self.upload(socket, event["evidence_id"]))
                             )
-                        case "evidence.release":
-                            self.cache.release(event["ids"])
                         case "report.ready":
                             self.ready.set()
                             return
@@ -217,15 +216,21 @@ async def export_report(base, session, output):
         markdown = (await http.get(prefix + "/report.md")).raise_for_status().text
         output.parent.mkdir(exist_ok=True, parents=True)
         evidence_dir = output.parent / f"{output.stem}.evidence"
-        ids = dict.fromkeys(item for row in report["timeline"] for item in row["attachments"])
+        if "entries" in report:
+            ids = dict.fromkeys(
+                row["attachment"]["evidence_id"] for row in report["entries"] if row["attachment"]
+            )
+        else:
+            ids = dict.fromkeys(item for row in report["timeline"] for item in row["attachments"])
         for item in ids:
             response = (await http.get(f"{prefix}/evidence/{item}")).raise_for_status()
             suffix = ".png" if response.headers["content-type"] == "image/png" else ".jpg"
             evidence_dir.mkdir(exist_ok=True)
             image = evidence_dir / (item + suffix)
             image.write_bytes(response.content)
-            markdown = markdown.replace(
-                f"](evidence/{item})", f"]({quote(evidence_dir.name)}/{image.name})"
+            path = f"{quote(evidence_dir.name)}/{image.name}"
+            markdown = markdown.replace(f"](evidence/{item})", f"]({path})").replace(
+                f'src="evidence/{item}"', f'src="{path}"'
             )
         output.write_text(markdown, encoding="utf-8")
         output.with_suffix(".json").write_text(

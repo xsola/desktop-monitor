@@ -98,7 +98,7 @@ flowchart TB
 
 **LLM 请求收在统一网关。** `llm.py` 通过 OpenAI 兼容的 Chat Completions 调用 DeepSeek，封装文本、带图请求、结构化输出校验、超时、有限重试和调用预算。分析模块决定何时初判、何时请求视觉复核。模型输出使用活动 ID 和证据 ID，代码校验这些 ID 属于当前会话。报告模型消费批次事实与分段结果，最终由程序渲染。测试用固定模型响应，真机演示在服务端用环境变量配置模型。 [DeepSeek 接入文档](https://api-docs.deepseek.com/zh-cn/)
 
-**工作记忆与报告证据分开。** 初判读取近期批次摘要和少量历史概述。分段先保存文字结果，再仅为入选的报告条目补齐附件。报告沿用审查时段、整体风险等级、会话信息、总体摘要、异常发现和带附件的操作明细。视觉复核与报告共用同一证据解析器和已上传缓存。跨批疑点跟踪和深度分析可在初判之后独立扩展。
+**工作记忆与报告证据分开。** 初判读取近期已确认的批次摘要，需要核验时才请求客户端的本地候选图。分段和终稿复用已经上传的图片。终稿将已确认活动按应用和时间归并，由模型撰写摘要、活动描述和处置建议。跨批疑点跟踪和深度分析可在初判之后独立扩展。
 
 **失败也是会话状态。** 每个批次记录分析结果、缺图或失败状态。模型失败时保留已接收数据，最终报告可先渲染已确认活动，并在结构化元数据里留出覆盖状态。不能把缺失数据推断为业务风险或全程正常。
 
@@ -107,13 +107,13 @@ flowchart TB
 | 方向 | 首版接口 | 作用 |
 | --- | --- | --- |
 | Client → Desktop MCP | stdio `initialize`、`tools/list`、`tools/call` | 发现 `list_displays` 和新增的 `capture_start`、`capture_get_before`、`capture_stop`。 |
-| Client ↔ Server | WS `/ws/monitor` | 会话启停、`activity.digest`、`activity.ack`、`evidence.request`、`evidence.unavailable`、`evidence.release`、`report.ready`。 |
+| Client ↔ Server | WS `/ws/monitor` | 会话启停、`activity.digest`、`activity.ack`、`evidence.request`、`evidence.unavailable`、`report.ready`。 |
 | Client → Server | HTTP `PUT /sessions/{id}/evidence/{evidence_id}` | 上传经裁切的图片。同一 ID 重传相同内容可安全重试。 |
 | 报告读端 → Server | HTTP `GET /sessions/{id}/report`、`GET /sessions/{id}/report.md`、`GET /sessions/{id}/evidence/{evidence_id}` | 获取结构化报告、Markdown 和报告引用的证据图。 |
 
 - `capture.start` 由客户端在用户确认后发送，带客户端生成的 `capture_id` 与协议版本。服务端在 `capture.started` 中返回会话 ID、状态和最高已确认序号。重连用原 `capture_id` 继续同一会话。
 - 摘要序列从 1 开始。服务端以 `(session_id, seq)` 去重，提交存储后确认最高连续序号。短时断线期间保留有界待发队列，重连从已确认位置回放。
-- 默认没有预设录制时长，用户在录制终端用 Ctrl+C 停采，也可以显式指定结束时间。停止时 Client 补发尾包，确认后发送 `capture.finished(last_seq)`。Client 在结算窗口继续接收证据请求，直到 `report.ready` 或到达截止时间。Server 处理尾批、保存文本，再为选中的报告条目解析图片引用。超时或断线时用已有证据渲染，并记录覆盖状态。分段结算后可释放已用完的本地候选图。重复停止返回已有终态。
+- 默认没有预设录制时长，用户可按 Ctrl+C 停采，也可显式指定结束时间。停止时 Client 补发尾包，确认后发送 `capture.finished(last_seq)`。结算窗口内，Client 继续响应尾批视觉复核的证据请求。服务端保存终稿并返回 `report.ready` 后，Client 清理本次会话的候选图临时目录。重复停止返回已有终态。
 - 首版用服务端 SQLite 持久化会话、批次、报告和已请求的证据图。客户端待发队列只保留在运行中的进程。进程退出后可对已收到数据生成部分报告。
 
 ## 计划目录
