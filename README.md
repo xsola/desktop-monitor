@@ -4,22 +4,14 @@ Desktop Monitor 将用户主动录制的 Windows 桌面操作按应用和任务�
 
 ## 录制 Windows 主屏并用 DeepSeek 生成报告
 
-需要 Windows、Python 3.11+ 和 Desktop MCP 0.3.0 或更新版本。先把两个源码目录放在同一级，并让下面两个 PowerShell 终端都使用同一个 Python 环境。
-
-```text
-projects/
-├── desktop-monitor/
-│   └── run_monitor.py
-└── desktop-mcp/
-    └── run_mcp.py
-```
+需要 Windows、Python 3.11+ 和 [Desktop MCP](https://github.com/xsola/desktop-mcp)。下面的命令会安装已验证兼容的 `v0.3.0`，需要 Git。两个 PowerShell 终端都使用同一个 Python 环境。
 
 ### 1. 终端 A：安装依赖并启动服务端
 
 在 `desktop-monitor` 目录运行。服务端会从本目录的 `.env` 读取 `DEEPSEEK_API_KEY`。已有配置可直接复用，首次配置可将 [`.env.example`](.env.example) 复制为 `.env` 后填入密钥。
 
 ```powershell
-python -m pip install -r requirements.txt -r ..\desktop-mcp\requirements.txt
+python -m pip install -r requirements.txt "desktop-mcp @ git+https://github.com/xsola/desktop-mcp.git@v0.3.0"
 python run_monitor.py serve
 ```
 
@@ -70,6 +62,8 @@ Invoke-Item .\outputs\demo.md
 | 录制单个窗口 | 先运行 `python run_monitor.py windows`，再运行 `python run_monitor.py record --window 123456`，将数字换成输出的窗口句柄。 |
 | 切换采集帧率 | `python run_monitor.py record --fps 8`。省略时使用 Desktop MCP 配置。 |
 | MCP 在其他目录 | `python run_monitor.py record --mcp-script "D:\path\to\desktop-mcp\run_mcp.py"`。 |
+
+同时开发两个项目时，可将两个源码目录放在同一级，并在同一个 Python 环境中安装两套依赖（`python -m pip install -r requirements.txt -r ..\desktop-mcp\requirements.txt`）。Monitor 会优先采用发现的源码入口。
 
 ## 架构
 

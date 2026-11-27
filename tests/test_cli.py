@@ -10,7 +10,7 @@ from desktop_monitor.client import mcp_capture
 from desktop_monitor.client import session as client_session
 
 
-def test_mcp_discovery_prefers_override_then_submodule_then_sibling(tmp_path, monkeypatch):
+def test_mcp_discovery_prefers_source_checkouts_then_installed_package(tmp_path, monkeypatch):
     root = tmp_path / "desktop-monitor"
     vendor = root / "vendor" / "desktop-mcp" / "run_mcp.py"
     sibling = tmp_path / "desktop-mcp" / "run_mcp.py"
@@ -27,7 +27,7 @@ def test_mcp_discovery_prefers_override_then_submodule_then_sibling(tmp_path, mo
     sibling.unlink()
     assert resolve(root, sys.executable, None) is None
     monkeypatch.setattr(mcp_capture.importlib.util, "find_spec", lambda name: None)
-    with pytest.raises(mcp_capture.CaptureError, match="submodule update"):
+    with pytest.raises(mcp_capture.CaptureError, match="Install desktop-mcp"):
         resolve(root, sys.executable, None)
     with pytest.raises(mcp_capture.CaptureError, match="existing Python script"):
         resolve(root, sys.executable, vendor)

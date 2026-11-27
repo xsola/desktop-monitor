@@ -51,8 +51,8 @@ def resolve_mcp_script(project_root: Path | None, executable: str, explicit: Pat
     if installed:
         return None
     raise CaptureError(
-        "Desktop MCP was not found. Initialize vendor/desktop-mcp with "
-        "'git submodule update --init --recursive', use a sibling desktop-mcp checkout, "
+        "Desktop MCP was not found. Install desktop-mcp in the selected Python environment, "
+        "use a sibling desktop-mcp checkout, "
         "or specify --mcp-script."
     )
 
